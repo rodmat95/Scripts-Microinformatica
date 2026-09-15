@@ -1,6 +1,8 @@
 Start-Sleep -Seconds 20
 
-Start-Transcript -Path "C:\Windows\Temp\Reset-Network.log" -Append
+Start-Transcript -Path "C:\Temp\Reset-Network.log" -Append
+
+$env:COMPUTERNAME
 
 try {
     ipconfig /release
@@ -19,7 +21,7 @@ try {
 
 }
 catch {
-    $_ | Out-File "C:\Windows\Temp\Reset-Network-error.log" -Append
+    $_ | Out-File "C:\Temp\Reset-Network-error.log" -Append
 }
 
 Stop-Transcript

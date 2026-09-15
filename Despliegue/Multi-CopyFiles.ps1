@@ -1,19 +1,19 @@
-﻿# Contador de equipos por contador
+﻿<#
+# Contador de equipos por contador
 $computers    = 4..18 | ForEach-Object { "A12AVD01-$_" }
-
-<#
-# Lista de equipos por contador
-$computers     = @(
-	'P12MIC02','P12MIC13','P12MIC04'
-)
 #>
 
+# Lista de equipos por contador
+$computers    = @(
+	'172.19.176.85'
+)
+
 # Origen LOCAL
-$sourcePath = 'D:\0. Empaquetado\Notepad++\npp.8.8.2.Installer.x64.exe'   # archivo o carpeta
+$sourcePath = '\\10.30.20.20\Instaladores\+ SW ESTANDAR\Datatec\Datatec 7.05'   # archivo o carpeta
 
 # Ruta destino
-$shareRoot    = 'C$'
-$relativePath = 'Temp'   # '' = raíz | 'Tools' = subcarpeta
+$shareRoot    = 'D$'
+$relativePath = 'Prueba'   # '' = raíz | 'Tools' = subcarpeta
 
 # Encabezado
 $nombre = Split-Path $sourcePath -Leaf

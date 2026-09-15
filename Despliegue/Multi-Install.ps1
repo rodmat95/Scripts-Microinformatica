@@ -1,6 +1,5 @@
 # Contador de equipos por contador
-$computers    = 4..18 | ForEach-Object { "A12AVD01-$_" }
-
+$computers    = (19..38) + (149..163) | ForEach-Object { "A12AVD01-$_" }
 <#
 # Lista de equipos por contador
 $computers     = @(
@@ -9,8 +8,8 @@ $computers     = @(
 #>
 
 # Componentes de la ruta
-$localRoot     = 'C:\Temp' 
-$relativePath  = 'npp.8.8.2.Installer.x64.exe'
+$localRoot     = 'C:' 
+$relativePath  = 'Temp\MobaXterm_installer_26.3.msi'
 
 # Encabezado
 $nombre = Split-Path $relativePath -Leaf
@@ -39,15 +38,15 @@ $resultados = Invoke-Command -ComputerName $computers -ThrottleLimit 30 -ScriptB
 		
 		# Argumentos por Tipo
 		$exeArgs = "/S"
-		$msiArgs = "/qn /norestart ALLUSERS=1"
+		$msiArgs = "/qn ALLUSERS=1 /norestart"
 		
         # Swicher de Argumentos
 		switch ($ext) {
 			'.msi' {
-				$installerArgs = "/i `"$installer`" $msiArgs"
+				$logFile = "C:\Temp\MobaXterm_Install.log"
+				$installerArgs = "/i `"$installer`" $msiArgs /L*v `"$logFile`""
 				$file = "msiexec.exe"
 			}
-
 			'.exe' {
 				$installerArgs = $exeArgs
 				$file = $installer
@@ -101,5 +100,5 @@ $erroresProcesados = foreach ($err in $errores) {
 $resultados + $erroresProcesados |
 Select-Object Equipo, Tipo, Resultado, ExitCode, Ruta, Fecha |
 Sort-Object Equipo |
-Out-GridView -Title "Despliegue de Instalación"
-#Format-Table -AutoSize
+Out-GridView -Title "Despliegue de Instalación: $nombre"
+Format-Table -AutoSize
