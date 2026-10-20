@@ -1,7 +1,6 @@
 # Solicitar el nombre del equipo o IP
 $remote = Read-Host "Ingrese el nombre o IP del equipo remoto"
 
-
 Invoke-Command -ComputerName $remote -ScriptBlock {
 
     Start-Process powershell.exe `

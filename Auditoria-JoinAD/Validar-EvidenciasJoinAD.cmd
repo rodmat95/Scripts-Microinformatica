@@ -1,0 +1,1 @@
+powershell -NoExit -ExecutionPolicy Bypass -File ".\Validar-EvidenciasJoinAD.ps1"

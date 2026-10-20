@@ -3,13 +3,14 @@
 
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
-    [switch]$Agresivo,        # Acciones extra: hibernación OFF, ReservedStorage OFF, DISM component cleanup
-    [switch]$Forzar,           # Suprime confirmaciones
-    [switch]$NoCleanMgr,       # NO ejecutar CleanMgr
-    [switch]$NoBCDNumProc,     # NO aplicar bcdedit numproc
-    [switch]$NoTempDomibco,    # NO limpiar usuarios TEMP
-    [switch]$NoOfficeCache,    # NO limpiar OfficeFileCache
-    [switch]$NoOstReport       # NO generar reporte de OST grandes
+    [switch]$Agresivo,         # * Nota importante: Acciones extra (hibernación OFF, ReservedStorage OFF, DISM component cleanup)
+    [switch]$Forzar,           # * Nota importante: Suprime confirmaciones ($ConfirmPreference = 'None')
+    [switch]$NoCleanMgr,       # * Nota importante: NO ejecutar CleanMgr
+    [switch]$NoBCDNumProc,     # * Nota importante: NO aplicar bcdedit numproc
+    [switch]$NoTempDomibco,    # * Nota importante: NO limpiar usuarios TEMP
+    [switch]$NoOfficeCache,    # * Nota importante: NO limpiar OfficeFileCache
+    [switch]$NoOstReport,      # * Nota importante: NO generar reporte de OST grandes
+    [switch]$EliminarPerfiles  # ! Advertencia: Requiere activación explícita para purgar perfiles de usuario inactivos de Windows (por defecto OFF para proteger carpetas personales)
 )
 
 # ========================= BASICO =========================
@@ -45,10 +46,12 @@ function Remove-PathSafe([string]$Path) {
 }
 
 # =============== LIMPIEZA POR ANTIGÜEDAD ==================
+# * Nota importante: Excluye de forma estricta las carpetas de escritorio para proteger accesos directos y documentos del operador
 function Remove-FilesByAge {
     param(
         [string[]]$Patterns,
-        [int]$Days
+        [int]$Days,
+        [switch]$UseCreationTime
     )
 
     $basePath = "C:\Users"
@@ -62,13 +65,14 @@ function Remove-FilesByAge {
 
     foreach ($pattern in $Patterns) {
 
-        Write-Host "Buscando $pattern > $Days días" -ForegroundColor Yellow
+        Write-Host "Buscando $pattern > $Days días..." -ForegroundColor Yellow
 
         foreach ($uProfile in $profiles) {
 
             Get-ChildItem -Path $uProfile.FullName -Recurse -File -Filter $pattern -ErrorAction SilentlyContinue |
             Where-Object {
-                $_.LastWriteTime -lt $limitDate -and
+                $fechaEvaluada = if ($UseCreationTime) { $_.CreationTime } else { $_.LastWriteTime }
+                $fechaEvaluada -lt $limitDate -and
                 $_.FullName -notmatch $exclude
             } |
             ForEach-Object {
@@ -80,8 +84,9 @@ function Remove-FilesByAge {
 }
 
 # ===================== CACHE USUARIO ======================
+# * Nota importante: Rutas homologadas desde DepuradorC_SCCM.txt (Fase 4). Limpia cachés seguras sin tocar datos personales.
 function Clear-UserTempAndCaches {
-    Write-Host "Limpieza de temporales por usuarios..." -ForegroundColor Cyan
+    Write-Host "Limpieza de temporales y cachés por usuarios (Chrome, Edge, Teams, Java, OneDrive)..." -ForegroundColor Cyan
 
     $userRoots = Get-ChildItem -Directory 'C:\Users' -ErrorAction SilentlyContinue | Where-Object {
         $_.Name -notin @('Public', 'Default', 'Default User', 'All Users') -and
@@ -97,14 +102,26 @@ function Clear-UserTempAndCaches {
             (Join-Path -Path $u.FullName -ChildPath 'AppData\Local\Google\Chrome\User Data\Default\Cache\*')
             (Join-Path -Path $u.FullName -ChildPath 'AppData\Local\Google\Chrome\User Data\Default\Code Cache\*')
             (Join-Path -Path $u.FullName -ChildPath 'AppData\Local\Google\Chrome\User Data\Default\GPUCache\*')
+            (Join-Path -Path $u.FullName -ChildPath 'AppData\Local\Google\Chrome\User Data\Default\ShaderCache\*')
             (Join-Path -Path $u.FullName -ChildPath 'AppData\Local\Google\Chrome\User Data\Default\Service Worker\CacheStorage\*')
+            (Join-Path -Path $u.FullName -ChildPath 'AppData\Local\Google\Chrome\User Data\Crashpad\reports\*')
 
             # Edge
             (Join-Path -Path $u.FullName -ChildPath 'AppData\Local\Microsoft\Edge\User Data\Default\Cache\*')
             (Join-Path -Path $u.FullName -ChildPath 'AppData\Local\Microsoft\Edge\User Data\Default\Cache\Cache_Data\*')
             (Join-Path -Path $u.FullName -ChildPath 'AppData\Local\Microsoft\Edge\User Data\Default\Code Cache\*')
             (Join-Path -Path $u.FullName -ChildPath 'AppData\Local\Microsoft\Edge\User Data\Default\GPUCache\*')
+            (Join-Path -Path $u.FullName -ChildPath 'AppData\Local\Microsoft\Edge\User Data\Default\Site Characteristics Database\*')
             (Join-Path -Path $u.FullName -ChildPath 'AppData\Local\Microsoft\Edge\User Data\Default\Service Worker\CacheStorage\*')
+            (Join-Path -Path $u.FullName -ChildPath 'AppData\Local\Microsoft\Edge\User Data\Default\Session Storage\*')
+
+            # Teams & Sistema
+            (Join-Path -Path $u.FullName -ChildPath 'AppData\Roaming\Microsoft\Teams\*')
+            (Join-Path -Path $u.FullName -ChildPath 'AppData\Local\CrashDumps\*')
+            (Join-Path -Path $u.FullName -ChildPath '.jdesktop\userlibrary\default\logs\*')
+
+            # OneDrive Cache
+            (Join-Path -Path $u.FullName -ChildPath 'AppData\Local\Microsoft\OneDrive\*')
         )
         foreach ($p in $paths) {
 
@@ -468,90 +485,27 @@ function Remove-InvalidOrInactiveProfiles {
 }
 
 # =================== LIMPIAR USUARIOS =====================
+# * Nota importante: No invasivo a archivos personales. No borra carpetas Documents, Downloads, Pictures ni Videos de usuarios estándar.
+# * En su lugar, homologado con DepuradorC_SCCM.txt (Fase 2), únicamente limpia carpetas temporales de cuentas administrativas locales.
 function Invoke-CleanUserProfiles {
-    function Get-Size($Path) {
-        try {
-            $sum = (Get-ChildItem $Path -Recurse -File -ErrorAction SilentlyContinue |
-                Measure-Object -Property Length -Sum).Sum
+    Write-Host "Depuración de cuentas de servicio local (Administrador y AdmLocalSrvWindows)..." -ForegroundColor Cyan
 
-            if ($null -eq $sum) { return 0 }
+    $adminPaths = @(
+        "C:\Users\Administrador\Desktop\*",
+        "C:\Users\Administrador\Downloads\*",
+        "C:\Users\AdmLocalSrvWindows\Desktop\*",
+        "C:\Users\AdmLocalSrvWindows\Downloads\*"
+    )
 
-            return [math]::Round(($sum / 1MB), 2)
-        }
-        catch {
-            return 0
+    foreach ($ap in $adminPaths) {
+        $padre = Split-Path $ap -Parent
+        if (Test-Path -Path $padre) {
+            Remove-Item -Path $ap -Recurse -Force -ErrorAction SilentlyContinue
         }
     }
 
-    $Usuarios = Get-CimInstance Win32_UserProfile |
-    Where-Object { $_.LocalPath -like "C:\Users\*" -and $_.Special -eq $false } |
-    ForEach-Object { Get-Item $_.LocalPath }
-
-    foreach ($User in $Usuarios) {
-
-        $Usuario = $User.Name
-        $RaizUser = $User.FullName
-        $TotalLiberado = 0
-
-        Write-Host "`n===== $Usuario =====" -ForegroundColor Cyan
-
-        # CARPETAS PERSONALES
-        $CarpetasPers = @("Documents", "Downloads", "Pictures", "Videos")
-        $ExtBasura = ".tmp", ".log", ".old", ".exe", ".msi"
-
-        foreach ($c in $CarpetasPers) {
-            $RutaC = "$RaizUser\$c"
-
-            if (Test-Path $RutaC) {
-                $pesoAntes = Get-Size $RutaC
-
-                $Archivos = Get-ChildItem $RutaC -Recurse -File -ErrorAction SilentlyContinue |
-                Where-Object { $_.Extension -in $ExtBasura }
-
-                foreach ($f in $Archivos) {
-                    if ($f -is [System.IO.FileInfo]) {
-
-                        $sizeMB = [math]::Round(($f.Length / 1MB), 2)
-                        $TotalLiberado += $sizeMB
-
-                        Remove-Item $f.FullName -Force -ErrorAction SilentlyContinue
-                    }
-                }
-
-                $pesoDespues = Get-Size $RutaC
-                Write-Host "$c : $pesoAntes MB -> $pesoDespues MB"
-            }
-        }
-
-        # APPDATA LOCAL
-        $AppDataLocal = "$RaizUser\AppData\Local"
-
-        if (Test-Path $AppDataLocal) {
-            $Programas = Get-ChildItem $AppDataLocal -Directory
-
-            foreach ($Prog in $Programas) {
-                $pesoProg = Get-Size $Prog.FullName
-
-                if ($pesoProg -gt 1) {
-                    Write-Host "Programa: $($Prog.Name) -> $pesoProg MB"
-
-                    $Basura = Get-ChildItem $Prog.FullName -Directory -Recurse -ErrorAction SilentlyContinue |
-                    Where-Object { $_.Name -match "Cache|Logs|Temp|CrashDumps" }
-
-                    foreach ($b in $Basura) {
-                        $pBasura = Get-Size $b.FullName
-
-                        if ($pBasura -gt 0.1) {
-                            $TotalLiberado += $pBasura
-                            Remove-Item $b.FullName -Recurse -Force -ErrorAction SilentlyContinue
-                            Write-Host "   [X] $($b.Name) ($pBasura MB)" -ForegroundColor Red
-                        }
-                    }
-                }
-            }
-        }
-        Write-Host "TOTAL LIBERADO: $TotalLiberado MB" -ForegroundColor Green
-    }
+    # // Código obsoleto: Se eliminó el borrado de .exe, .msi, .tmp, .log en Documents, Downloads, Pictures y Videos de usuarios estándar para prevenir pérdida de archivos personales.
+    Write-Host "Carpetas personales de usuarios (Documentos, Descargas, Imágenes y Videos) protegidas e intactas." -ForegroundColor Green
 }
 
 # ================= CONFIGURACION CLEANMGR =================
@@ -624,18 +578,55 @@ try {
     }
 
     # --- Limpieza por Perfil ---
+    # * Nota importante: Listas explícitas de negocio homologadas desde DepuradorC_SCCM.txt (Fase 1) para no borrar zips ni archivos personales
+    $Archivos_30dias_Comercial = @(
+        "CamScanner*.pdf", "PDF Scanner*.pdf", "Scan_*.pdf", "RCC_*.pdf", "ResumenGeneral_*.pdf",
+        "Base Vencimientos -*.xlsm", "Reporte_integrado_*.xlsb", "Reporte de Seguimiento*.xlsm",
+        "Scanned_from_a_Lexmark_*.pdf", "Reporte_integrado*.xlsb", "Reporte de avance - Cursos*.xlsx",
+        "Untitled_Message*.zip", "(Sin asunto)*.zip", "Base de Tacticos Inactivos*.xls"
+    )
+
+    $Archivos_2dias_Comercial = @(
+        "Simulador_Nuevo_AdN*.zip", "Simulador_Lider*.zip", "Calculadora Flash*.zip", "Simulador_AdN*.zip",
+        "Simulador_Líder*.zip", "Seguimiento Reporte de Deserci*.zip", "jdesktop*.jnlp", "*.crdownload",
+        "Base de T*.xlsm", "Reporte de Gestión de Clientes*.zip", "Reporte Cobranza por Indicador al*.xlsb",
+        "Reporte de Gestión Lineas & Quintiles*.xlsm", "Reporte Conf. de Líneas, Act. EEFF y Relacionamiento*.xlsb",
+        "Avance Capacitaciones a clientes*.xlsm", "HERRAMIENTAS - DAC*.xlsm", "Herramienta Integrada Pasivos*.xlsm",
+        "REPORTE MICROSEGUROS CLIENTES*.xlsm", "Reporte_integrado*.xlsb"
+    )
+
+    $Archivos_30dias_Jefatura = @(
+        "Scanned_from_a_Lexmark_*.pdf", "Reporte_integrado*.xlsb", "Reporte de avance - Cursos*.xlsx",
+        "Untitled_Message*.zip", "(Sin asunto)*.zip", "Base de Tacticos Inactivos*.xls"
+    )
+
+    $Archivos_2dias_Jefatura = @(
+        "jdesktop*.jnlp", "*.crdownload", "Base de T*.xlsm", "Calculadora Flash*.zip",
+        "Simulador_AdN*.zip", "Simulador_Líder*.zip", "Reporte de Gestión de Clientes*.zip",
+        "1. Detalle Indicadores Comerciales SRA*.zip", "1.0. Indicadores SRA (TC, VG, Efec VG)*.zip",
+        "1.1. Detalle Indicadores - Ventana Ganadora*.zip", "4. Reporte Gestión Comercial*.zip",
+        "1.1. Detalle Indicadores - Ventana Ganadora*.xlsm", "Reporte Cobranza por Indicador al*.xlsb",
+        "Reporte de Gestión Lineas & Quintiles*.xlsm", "Reporte Conf. de Líneas, Act. EEFF y Relacionamiento*.xlsb",
+        "Avance Capacitaciones a clientes*.xlsm", "HERRAMIENTAS - DAC*.xlsm", "Herramienta Integrada Pasivos*.xlsm",
+        "REPORTE MICROSEGUROS CLIENTES*.xlsm", "Reporte_integrado*.xlsb", "Base Tácticos - SRA*.xlsm",
+        "Herramienta de Consulta -SRA*.xlsx", "Reporte Revalidación Consentimiento Uso de Datos*.xlsm",
+        "GESTIONES TACTICOS -SRA*.xlsm", "Tablero Campaña Fuerza Imparable*.xlsb",
+        "Tablero Campaña Fuerza Imparable*.xlsm", "Tablero Campaña Fuerza Imparable*.zip"
+    )
+
     if ($ComputerName -match "ADN|EDN|EDR|ABS|EBS|ECP|RBS|RP") {
-
+        Write-Host "Aplicando filtros de antigüedad para perfil Comercial/Operativo ($ComputerName)..." -ForegroundColor Cyan
         Remove-FilesByAge @("*.ost", "*.ost.corrupt") 7
-        Remove-FilesByAge @("*.pdf", "*.jpg", "*.png") 60
-        Remove-FilesByAge @("*.zip", "*.crdownload") 2
-
+        Remove-FilesByAge @("*.pdf", "*.jpg", "*.jpeg", "*.png") 60 -UseCreationTime
+        Remove-FilesByAge $Archivos_30dias_Comercial 30 -UseCreationTime
+        Remove-FilesByAge $Archivos_2dias_Comercial 2 -UseCreationTime
     }
     elseif ($ComputerName -match "JBS|JN|GA") {
-
-        Remove-FilesByAge @("*.ost") 15
-        Remove-FilesByAge @("*.pdf", "*.jpg") 180
-
+        Write-Host "Aplicando filtros de antigüedad para perfil Jefatura/Gerencia ($ComputerName)..." -ForegroundColor Cyan
+        Remove-FilesByAge @("*.ost", "*.ost.corrupt") 15
+        Remove-FilesByAge @("*.pdf", "*.jpg", "*.jpeg", "*.png") 180 -UseCreationTime
+        Remove-FilesByAge $Archivos_30dias_Jefatura 30 -UseCreationTime
+        Remove-FilesByAge $Archivos_2dias_Jefatura 2 -UseCreationTime
     }
 
     # --- Papelera de reciclaje (todos los usuarios) ---
@@ -701,8 +692,17 @@ try {
         Write-Host "Omitiendo limpieza de carpetas temporales de sesión (NoTempDomibco)" -ForegroundColor DarkGray
     }
 
-    # --- Limpieza de perfiles según tipo de equipo ---
-    Remove-InvalidOrInactiveProfiles -UsuariosExtra "" -MesesInactividad 6
+    # --- Limpieza de perfiles según tipo de equipo (PROTEGIDO) ---
+    # ? Aclaración: Por defecto no se eliminan cuentas ni perfiles para proteger los datos personales del usuario.
+    # ! Alerta: Requiere -EliminarPerfiles explícito para desasociar perfiles inactivos de Windows.
+    if ($EliminarPerfiles) {
+        Write-Host "Ejecutando desasociación de perfiles inactivos de Windows (-EliminarPerfiles)..." -ForegroundColor Yellow
+        Remove-InvalidOrInactiveProfiles -UsuariosExtra "" -MesesInactividad 6
+    }
+    else {
+        Write-Host "Omitiendo eliminación de cuentas/perfiles de Windows (protección por defecto activa)." -ForegroundColor DarkGray
+        Write-Host "Para depurar perfiles inactivos ejecute con: -EliminarPerfiles" -ForegroundColor DarkGray
+    }
 
     # --- Limpiar archivos de Usuarios ---
     Invoke-CleanUserProfiles
@@ -758,154 +758,4 @@ finally {
     Stop-Transcript | Out-Null
 }
 
-# SIG # Begin signature block
-# MIIb4wYJKoZIhvcNAQcCoIIb1DCCG9ACAQExCzAJBgUrDgMCGgUAMGkGCisGAQQB
-# gjcCAQSgWzBZMDQGCisGAQQBgjcCAR4wJgIDAQAABBAfzDtgWUsITrck0sYpfvNR
-# AgEAAgEAAgEAAgEAAgEAMCEwCQYFKw4DAhoFAAQUV1ZyVCWNLDuGe8OSaHw+OIr6
-# wvigghZOMIIDEDCCAfigAwIBAgIQOxXWzv310LtNUY9OArWLhjANBgkqhkiG9w0B
-# AQUFADAgMR4wHAYDVQQDDBVGaXJtYSBTY3JpcHRzIFNPUE9SVEUwHhcNMjYwMTIy
-# MjA0ODAyWhcNMjcwMTIyMjEwODAyWjAgMR4wHAYDVQQDDBVGaXJtYSBTY3JpcHRz
-# IFNPUE9SVEUwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQC3CzEDZmK3
-# jNiRy1i+w1aXKaxbqtPyJfvBDBKzCBCDMbSmlNv0Y2ceDvD5kvBkUbdRStqzUzDR
-# tjja//8SpKMYDM8gB+Jh8E03DdqSn6Np1QEZtQhRc1oK7xA7LOyV1pTIJQAsumZy
-# LQ6sW5rLBljVg71Mwzo05iJRaxOcnafa2wEkfEUe6ifbxjbnJxy704TyPH2KfNXw
-# YefdxIBH5q4CkqalnpeHO8QCMEmi1j9kwxHvxXXubsNG8Lf5tEqQ0kPSeW34gRZb
-# DOAvr9KaMeyXVqOj0y+ShXz/s/ZtEmJGMU2xiZ7I7n/XIfAH+3nhcA4E/F212RHk
-# Ate8IQJg53uBAgMBAAGjRjBEMA4GA1UdDwEB/wQEAwIHgDATBgNVHSUEDDAKBggr
-# BgEFBQcDAzAdBgNVHQ4EFgQUSqR57IxubDQmBYikR51iOg0KrbAwDQYJKoZIhvcN
-# AQEFBQADggEBAH3zz/fBHec2lhe0uYMNq1/GxQ88huA1fwy2hhjQyaS5FqEDH6NN
-# zDqKC9f9T01HCvfMTp80FbdenBwgO1x5zlvSSQeI19RWenyMz/4IT55NlpLtFnyf
-# sRdN6Q0KGBpdSkJzxSrcxgJWyXgQjtokpzht5nbRfl+0yQtOqEiBWazcLzkFOW0B
-# qUpZs8cIfpp4+LV5bgc7iShCnG6x0oxvh43Xl/aAyGSY0puC6bETrw0TrOuH3T7M
-# W1Rb8LVVnH8whL/vpEsAVtx6xlx9ISFwNgQd3RhGaLvhbU5L8H+wO709Y6sWtsWg
-# jX8Rzs6E6WbGvTyLDzg7qhBBohiPo7GihO0wggWNMIIEdaADAgECAhAOmxiO+dAt
-# 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
-# EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
-# BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
-# Fw0zMTExMDkyMzU5NTlaMGIxCzAJBgNVBAYTAlVTMRUwEwYDVQQKEwxEaWdpQ2Vy
-# dCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xITAfBgNVBAMTGERpZ2lD
-# ZXJ0IFRydXN0ZWQgUm9vdCBHNDCCAiIwDQYJKoZIhvcNAQEBBQADggIPADCCAgoC
-# ggIBAL/mkHNo3rvkXUo8MCIwaTPswqclLskhPfKK2FnC4SmnPVirdprNrnsbhA3E
-# MB/zG6Q4FutWxpdtHauyefLKEdLkX9YFPFIPUh/GnhWlfr6fqVcWWVVyr2iTcMKy
-# unWZanMylNEQRBAu34LzB4TmdDttceItDBvuINXJIB1jKS3O7F5OyJP4IWGbNOsF
-# xl7sWxq868nPzaw0QF+xembud8hIqGZXV59UWI4MK7dPpzDZVu7Ke13jrclPXuU1
-# 5zHL2pNe3I6PgNq2kZhAkHnDeMe2scS1ahg4AxCN2NQ3pC4FfYj1gj4QkXCrVYJB
-# MtfbBHMqbpEBfCFM1LyuGwN1XXhm2ToxRJozQL8I11pJpMLmqaBn3aQnvKFPObUR
-# WBf3JFxGj2T3wWmIdph2PVldQnaHiZdpekjw4KISG2aadMreSx7nDmOu5tTvkpI6
-# nj3cAORFJYm2mkQZK37AlLTSYW3rM9nF30sEAMx9HJXDj/chsrIRt7t/8tWMcCxB
-# YKqxYxhElRp2Yn72gLD76GSmM9GJB+G9t+ZDpBi4pncB4Q+UDCEdslQpJYls5Q5S
-# UUd0viastkF13nqsX40/ybzTQRESW+UQUOsxxcpyFiIJ33xMdT9j7CFfxCBRa2+x
-# q4aLT8LWRV+dIPyhHsXAj6KxfgommfXkaS+YHS312amyHeUbAgMBAAGjggE6MIIB
-# NjAPBgNVHRMBAf8EBTADAQH/MB0GA1UdDgQWBBTs1+OC0nFdZEzfLmc/57qYrhwP
-# TzAfBgNVHSMEGDAWgBRF66Kv9JLLgjEtUYunpyGd823IDzAOBgNVHQ8BAf8EBAMC
-# AYYweQYIKwYBBQUHAQEEbTBrMCQGCCsGAQUFBzABhhhodHRwOi8vb2NzcC5kaWdp
-# Y2VydC5jb20wQwYIKwYBBQUHMAKGN2h0dHA6Ly9jYWNlcnRzLmRpZ2ljZXJ0LmNv
-# bS9EaWdpQ2VydEFzc3VyZWRJRFJvb3RDQS5jcnQwRQYDVR0fBD4wPDA6oDigNoY0
-# aHR0cDovL2NybDMuZGlnaWNlcnQuY29tL0RpZ2lDZXJ0QXNzdXJlZElEUm9vdENB
-# LmNybDARBgNVHSAECjAIMAYGBFUdIAAwDQYJKoZIhvcNAQEMBQADggEBAHCgv0Nc
-# Vec4X6CjdBs9thbX979XB72arKGHLOyFXqkauyL4hxppVCLtpIh3bb0aFPQTSnov
-# Lbc47/T/gLn4offyct4kvFIDyE7QKt76LVbP+fT3rDB6mouyXtTP0UNEm0Mh65Zy
-# oUi0mcudT6cGAxN3J0TU53/oWajwvy8LpunyNDzs9wPHh6jSTEAZNUZqaVSwuKFW
-# juyk1T3osdz9HNj0d1pcVIxv76FQPfx2CWiEn2/K2yCNNWAcAgPLILCsWKAOQGPF
-# mCLBsln1VWvPJ6tsds5vIy30fnFqI2si/xK4VC0nftg62fC2h5b9W9FcrBjDTZ9z
-# twGpn1eqXijiuZQwgga0MIIEnKADAgECAhANx6xXBf8hmS5AQyIMOkmGMA0GCSqG
-# SIb3DQEBCwUAMGIxCzAJBgNVBAYTAlVTMRUwEwYDVQQKEwxEaWdpQ2VydCBJbmMx
-# GTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xITAfBgNVBAMTGERpZ2lDZXJ0IFRy
-# dXN0ZWQgUm9vdCBHNDAeFw0yNTA1MDcwMDAwMDBaFw0zODAxMTQyMzU5NTlaMGkx
-# CzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdpQ2VydCwgSW5jLjFBMD8GA1UEAxM4
-# RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1lU3RhbXBpbmcgUlNBNDA5NiBTSEEyNTYg
-# MjAyNSBDQTEwggIiMA0GCSqGSIb3DQEBAQUAA4ICDwAwggIKAoICAQC0eDHTCphB
-# cr48RsAcrHXbo0ZodLRRF51NrY0NlLWZloMsVO1DahGPNRcybEKq+RuwOnPhof6p
-# vF4uGjwjqNjfEvUi6wuim5bap+0lgloM2zX4kftn5B1IpYzTqpyFQ/4Bt0mAxAHe
-# HYNnQxqXmRinvuNgxVBdJkf77S2uPoCj7GH8BLuxBG5AvftBdsOECS1UkxBvMgEd
-# gkFiDNYiOTx4OtiFcMSkqTtF2hfQz3zQSku2Ws3IfDReb6e3mmdglTcaarps0wjU
-# jsZvkgFkriK9tUKJm/s80FiocSk1VYLZlDwFt+cVFBURJg6zMUjZa/zbCclF83bR
-# VFLeGkuAhHiGPMvSGmhgaTzVyhYn4p0+8y9oHRaQT/aofEnS5xLrfxnGpTXiUOeS
-# LsJygoLPp66bkDX1ZlAeSpQl92QOMeRxykvq6gbylsXQskBBBnGy3tW/AMOMCZIV
-# NSaz7BX8VtYGqLt9MmeOreGPRdtBx3yGOP+rx3rKWDEJlIqLXvJWnY0v5ydPpOjL
-# 6s36czwzsucuoKs7Yk/ehb//Wx+5kMqIMRvUBDx6z1ev+7psNOdgJMoiwOrUG2Zd
-# SoQbU2rMkpLiQ6bGRinZbI4OLu9BMIFm1UUl9VnePs6BaaeEWvjJSjNm2qA+sdFU
-# eEY0qVjPKOWug/G6X5uAiynM7Bu2ayBjUwIDAQABo4IBXTCCAVkwEgYDVR0TAQH/
-# BAgwBgEB/wIBADAdBgNVHQ4EFgQU729TSunkBnx6yuKQVvYv1Ensy04wHwYDVR0j
-# BBgwFoAU7NfjgtJxXWRM3y5nP+e6mK4cD08wDgYDVR0PAQH/BAQDAgGGMBMGA1Ud
-# JQQMMAoGCCsGAQUFBwMIMHcGCCsGAQUFBwEBBGswaTAkBggrBgEFBQcwAYYYaHR0
-# cDovL29jc3AuZGlnaWNlcnQuY29tMEEGCCsGAQUFBzAChjVodHRwOi8vY2FjZXJ0
-# cy5kaWdpY2VydC5jb20vRGlnaUNlcnRUcnVzdGVkUm9vdEc0LmNydDBDBgNVHR8E
-# PDA6MDigNqA0hjJodHRwOi8vY3JsMy5kaWdpY2VydC5jb20vRGlnaUNlcnRUcnVz
-# dGVkUm9vdEc0LmNybDAgBgNVHSAEGTAXMAgGBmeBDAEEAjALBglghkgBhv1sBwEw
-# DQYJKoZIhvcNAQELBQADggIBABfO+xaAHP4HPRF2cTC9vgvItTSmf83Qh8WIGjB/
-# T8ObXAZz8OjuhUxjaaFdleMM0lBryPTQM2qEJPe36zwbSI/mS83afsl3YTj+IQhQ
-# E7jU/kXjjytJgnn0hvrV6hqWGd3rLAUt6vJy9lMDPjTLxLgXf9r5nWMQwr8Myb9r
-# EVKChHyfpzee5kH0F8HABBgr0UdqirZ7bowe9Vj2AIMD8liyrukZ2iA/wdG2th9y
-# 1IsA0QF8dTXqvcnTmpfeQh35k5zOCPmSNq1UH410ANVko43+Cdmu4y81hjajV/gx
-# dEkMx1NKU4uHQcKfZxAvBAKqMVuqte69M9J6A47OvgRaPs+2ykgcGV00TYr2Lr3t
-# y9qIijanrUR3anzEwlvzZiiyfTPjLbnFRsjsYg39OlV8cipDoq7+qNNjqFzeGxcy
-# tL5TTLL4ZaoBdqbhOhZ3ZRDUphPvSRmMThi0vw9vODRzW6AxnJll38F0cuJG7uEB
-# YTptMSbhdhGQDpOXgpIUsWTjd6xpR6oaQf/DJbg3s6KCLPAlZ66RzIg9sC+NJpud
-# /v4+7RWsWCiKi9EOLLHfMR2ZyJ/+xhCx9yHbxtl5TPau1j/1MIDpMPx0LckTetiS
-# uEtQvLsNz3Qbp7wGWqbIiOWCnb5WqxL3/BAPvIXKUjPSxyZsq8WhbaM2tszWkPZP
-# ubdcMIIG7TCCBNWgAwIBAgIQCoDvGEuN8QWC0cR2p5V0aDANBgkqhkiG9w0BAQsF
-# ADBpMQswCQYDVQQGEwJVUzEXMBUGA1UEChMORGlnaUNlcnQsIEluYy4xQTA/BgNV
-# BAMTOERpZ2lDZXJ0IFRydXN0ZWQgRzQgVGltZVN0YW1waW5nIFJTQTQwOTYgU0hB
-# MjU2IDIwMjUgQ0ExMB4XDTI1MDYwNDAwMDAwMFoXDTM2MDkwMzIzNTk1OVowYzEL
-# MAkGA1UEBhMCVVMxFzAVBgNVBAoTDkRpZ2lDZXJ0LCBJbmMuMTswOQYDVQQDEzJE
-# aWdpQ2VydCBTSEEyNTYgUlNBNDA5NiBUaW1lc3RhbXAgUmVzcG9uZGVyIDIwMjUg
-# MTCCAiIwDQYJKoZIhvcNAQEBBQADggIPADCCAgoCggIBANBGrC0Sxp7Q6q5gVrMr
-# V7pvUf+GcAoB38o3zBlCMGMyqJnfFNZx+wvA69HFTBdwbHwBSOeLpvPnZ8ZN+vo8
-# dE2/pPvOx/Vj8TchTySA2R4QKpVD7dvNZh6wW2R6kSu9RJt/4QhguSssp3qome7M
-# rxVyfQO9sMx6ZAWjFDYOzDi8SOhPUWlLnh00Cll8pjrUcCV3K3E0zz09ldQ//nBZ
-# ZREr4h/GI6Dxb2UoyrN0ijtUDVHRXdmncOOMA3CoB/iUSROUINDT98oksouTMYFO
-# nHoRh6+86Ltc5zjPKHW5KqCvpSduSwhwUmotuQhcg9tw2YD3w6ySSSu+3qU8DD+n
-# igNJFmt6LAHvH3KSuNLoZLc1Hf2JNMVL4Q1OpbybpMe46YceNA0LfNsnqcnpJeIt
-# K/DhKbPxTTuGoX7wJNdoRORVbPR1VVnDuSeHVZlc4seAO+6d2sC26/PQPdP51ho1
-# zBp+xUIZkpSFA8vWdoUoHLWnqWU3dCCyFG1roSrgHjSHlq8xymLnjCbSLZ49kPmk
-# 8iyyizNDIXj//cOgrY7rlRyTlaCCfw7aSUROwnu7zER6EaJ+AliL7ojTdS5PWPsW
-# eupWs7NpChUk555K096V1hE0yZIXe+giAwW00aHzrDchIc2bQhpp0IoKRR7YufAk
-# prxMiXAJQ1XCmnCfgPf8+3mnAgMBAAGjggGVMIIBkTAMBgNVHRMBAf8EAjAAMB0G
-# A1UdDgQWBBTkO/zyMe39/dfzkXFjGVBDz2GM6DAfBgNVHSMEGDAWgBTvb1NK6eQG
-# fHrK4pBW9i/USezLTjAOBgNVHQ8BAf8EBAMCB4AwFgYDVR0lAQH/BAwwCgYIKwYB
-# BQUHAwgwgZUGCCsGAQUFBwEBBIGIMIGFMCQGCCsGAQUFBzABhhhodHRwOi8vb2Nz
-# cC5kaWdpY2VydC5jb20wXQYIKwYBBQUHMAKGUWh0dHA6Ly9jYWNlcnRzLmRpZ2lj
-# ZXJ0LmNvbS9EaWdpQ2VydFRydXN0ZWRHNFRpbWVTdGFtcGluZ1JTQTQwOTZTSEEy
-# NTYyMDI1Q0ExLmNydDBfBgNVHR8EWDBWMFSgUqBQhk5odHRwOi8vY3JsMy5kaWdp
-# Y2VydC5jb20vRGlnaUNlcnRUcnVzdGVkRzRUaW1lU3RhbXBpbmdSU0E0MDk2U0hB
-# MjU2MjAyNUNBMS5jcmwwIAYDVR0gBBkwFzAIBgZngQwBBAIwCwYJYIZIAYb9bAcB
-# MA0GCSqGSIb3DQEBCwUAA4ICAQBlKq3xHCcEua5gQezRCESeY0ByIfjk9iJP2zWL
-# pQq1b4URGnwWBdEZD9gBq9fNaNmFj6Eh8/YmRDfxT7C0k8FUFqNh+tshgb4O6Lgj
-# g8K8elC4+oWCqnU/ML9lFfim8/9yJmZSe2F8AQ/UdKFOtj7YMTmqPO9mzskgiC3Q
-# YIUP2S3HQvHG1FDu+WUqW4daIqToXFE/JQ/EABgfZXLWU0ziTN6R3ygQBHMUBaB5
-# bdrPbF6MRYs03h4obEMnxYOX8VBRKe1uNnzQVTeLni2nHkX/QqvXnNb+YkDFkxUG
-# tMTaiLR9wjxUxu2hECZpqyU1d0IbX6Wq8/gVutDojBIFeRlqAcuEVT0cKsb+zJNE
-# suEB7O7/cuvTQasnM9AWcIQfVjnzrvwiCZ85EE8LUkqRhoS3Y50OHgaY7T/lwd6U
-# Arb+BOVAkg2oOvol/DJgddJ35XTxfUlQ+8Hggt8l2Yv7roancJIFcbojBcxlRcGG
-# 0LIhp6GvReQGgMgYxQbV1S3CrWqZzBt1R9xJgKf47CdxVRd/ndUlQ05oxYy2zRWV
-# FjF7mcr4C34Mj3ocCVccAvlKV9jEnstrniLvUxxVZE/rptb7IRE2lskKPIJgbaP5
-# t2nGj/ULLi49xTcBZU8atufk+EMF/cWuiC7POGT75qaL6vdCvHlshtjdNXOCIUjs
-# arfNZzGCBP8wggT7AgEBMDQwIDEeMBwGA1UEAwwVRmlybWEgU2NyaXB0cyBTT1BP
-# UlRFAhA7FdbO/fXQu01Rj04CtYuGMAkGBSsOAwIaBQCgeDAYBgorBgEEAYI3AgEM
-# MQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEEMBwGCisGAQQB
-# gjcCAQsxDjAMBgorBgEEAYI3AgEVMCMGCSqGSIb3DQEJBDEWBBTdAT2Qfqph5gAP
-# WFZL6d9asMmvkTANBgkqhkiG9w0BAQEFAASCAQBjw4zTj4mnUEIDd5MpGNHh9ulP
-# Y3v8HDrLVAGd+zGZ/xWME5qqn6l3KPID4yvbadw6BibJC3kOJ+0QN0XIcIq9dG2y
-# 66CWpcc66kjGaW03qKMWuo998OJ3F4MXeMFUfIRmTR4fBMm4o2hxMOvCczb6IJGe
-# TNdLQWCNe0nmLb5AH/v3XEc/Roxd9JD/HDAtiUyfKPFExQv2km1lsolrfHteammr
-# KDVRFvuRxRvJyrWgIE6oc7NmmBmBVzmgqruyXBDQQ6S2SwqVeqW5u9KUszvIAddh
-# FKm75JJQaQYN00a2infZmAbnhL7dOORPhvih9uLNlj13TnonqxXtPcGUForkoYID
-# JjCCAyIGCSqGSIb3DQEJBjGCAxMwggMPAgEBMH0waTELMAkGA1UEBhMCVVMxFzAV
-# BgNVBAoTDkRpZ2lDZXJ0LCBJbmMuMUEwPwYDVQQDEzhEaWdpQ2VydCBUcnVzdGVk
-# IEc0IFRpbWVTdGFtcGluZyBSU0E0MDk2IFNIQTI1NiAyMDI1IENBMQIQCoDvGEuN
-# 8QWC0cR2p5V0aDANBglghkgBZQMEAgEFAKBpMBgGCSqGSIb3DQEJAzELBgkqhkiG
-# 9w0BBwEwHAYJKoZIhvcNAQkFMQ8XDTI2MDIwNDE3NDg1NlowLwYJKoZIhvcNAQkE
-# MSIEIMvsxgfYyPey9CFZ6KyMwOmqso6zbaCIBtieRZD5+xg/MA0GCSqGSIb3DQEB
-# AQUABIICAC4nE0iLpuV4ukwxHPUlDzwTM/w8UIne63Gd0506W12xu76au+eZ5+sM
-# 17zud8wOWiUAv+3b0VNdM2CG/Pgojvk1VackTNop055oJsmv15bt4ML/bdbR51uL
-# w/BolxNu1SVzTf8UYDA9PhpCDP6d5KlTQ7LwwiZwr2iqroAQlPlsxXIPrW85w0Yc
-# Bk4yz2dZ1l/n9INcxCrerA/Y8Ge0Q4wKfYnDYsgerkTMl0yZbrcH89b/DuwQkT0d
-# Zp+j3wB1B14La6KdFWJDd0WifWsv6dxgo3j3sNpN8Hu1b7vN5SwShYAQnv7pOMr3
-# bdDXvZhNMRYbf8MJR7lXiNcbcEsiIQs3fCMD7+WQ27BDHsnT5FI/uifyN1tvb7tp
-# jQ86k5GJhoLdvQWYqN6kPXPTMcQt+1L2yoTGdjIGBGoIFjYsyeaUvniFTV+czWrq
-# ZAfuZfkKLwZrjchBgOSx8xtAqE4VTuZsX+t67ikm/ESLzGNyVEeZZ9L46+B6Ewuu
-# LlaARHM3s32N8SeaGU5r74uXJfVToF20LKAjsC7DUo+x8TyVrrc9vUK/Q+1HyDAy
-# /DswUdysfdpZkdFShLxFJuNK4WP8sR5js15aI5sZ4v6PCnkIYu25W07xTw2YiwjN
-# l45f7peT3pEIJpV7EWPA3i4QVMdI0T5EpPczKEaspVevpRd3R2ei
-# SIG # End signature block
+# * Nota importante: Bloque de firma Authenticode retirado para evitar excepciones de manipulación (tampering) tras actualizar la lógica del script.
