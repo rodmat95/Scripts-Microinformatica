@@ -1,7 +1,22 @@
 ﻿<#
     Validar-EvidenciasJoinAD.ps1
-    Version: 1.5
+    Version: 1.6
     Editor: Stefanini - Rodrigo Ortiz
+
+    Novedades v1.6:
+    - Soporte para equipos Ticketera (P[Nro Agencia]TCK[Nro Orden]) y Display (P[Nro Agencia]DPL[Nro Orden]):
+        * Validación de OU esperada: domibco.com.pe/MIBANCO/Equipos/PcTicketeras
+        * Exentos de validación de evidencias por imágenes en la ruta compartida (Estado Evidencia: 'No Aplica').
+        * Contadores propios en el resumen de consola (Ticketeras y Displays).
+    - Alineación de reglas de validación de OU con Mover-EquiposAD.ps1:
+        * Laptops (L12*): domibco.com.pe/MIBANCO/Equipos/PcOficinaPrincipal/Laptop
+        * PCs Oficina Principal (P12*): domibco.com.pe/MIBANCO/Equipos/PcOficinaPrincipal/Win10
+        * PCs Agencias (P + 3 dígitos de agencia + cargo registrado):
+            - Jefes de Oficina (JBS, JN, GA): .../PcAgencias/JefesOficina
+            - Cajeros (RBS, RP): .../PcAgencias/Cajeros
+            - Analistas (ADN, ABS, EBS, EDN, EDR, ECP): .../PcAgencias/Analistas
+        * Los equipos que no coincidan con ninguna regla registrada ya no se asignan por defecto a Analistas;
+          se marcan como 'Sin Regla' e indican "No existe una regla de OU para: <Hostname>".
 
     Novedades v1.5:
     - Validación de OU en Active Directory según el Hostname del equipo:
@@ -67,10 +82,23 @@ param (
 # 1. VERIFICACIÓN DE REQUISITOS Y RESOLUCIÓN DE ANALISTA
 # ==============================================================================
 if (-not (Get-Module -ListAvailable -Name ActiveDirectory)) {
-    Write-Error "El módulo 'ActiveDirectory' para Windows PowerShell no está disponible en este equipo. Instale las herramientas RSAT."
+    Write-Host "`n[ERROR] El módulo 'ActiveDirectory' para Windows PowerShell no está disponible en este equipo." -ForegroundColor Red
+    Write-Host "Instale las herramientas RSAT: Active Directory Domain Services Tools para continuar.`n" -ForegroundColor Yellow
     return
 }
-Import-Module ActiveDirectory -ErrorAction SilentlyContinue
+
+if (-not (Get-Module -Name ActiveDirectory)) {
+    try {
+        if ($PSVersionTable.PSVersion.Major -ge 7) {
+            Import-Module ActiveDirectory -UseWindowsPowerShell -ErrorAction Stop
+        } else {
+            Import-Module ActiveDirectory -ErrorAction Stop
+        }
+    } catch {
+        Write-Host "`n[!] Error al cargar el módulo ActiveDirectory: $($_.Exception.Message)`n" -ForegroundColor Red
+        return
+    }
+}
 
 # Validación y preparación del filtro de analista (búsqueda como en ReporteJoinAD-Usuario.ps1)
 $usuarioAnalistaAD = $null
@@ -133,43 +161,40 @@ function Get-ExpectedOu {
     param([string]$Hostname)
     if ([string]::IsNullOrWhiteSpace($Hostname)) { return $null }
 
-    # 1. Todas las Laptop
-    if ($Hostname -match '^(?i)L') {
+    $hostUpper = $Hostname.Trim().ToUpper()
+
+    # 1. Laptop (L12*)
+    if ($hostUpper -like "L12*") {
         return "domibco.com.pe/MIBANCO/Equipos/PcOficinaPrincipal/Laptop"
     }
 
-    # 2. PCs que inician con P
-    if ($Hostname -match '^(?i)P') {
-        # Si es de agencias con rol Jefes de Oficina (JBS, JN, GA)
-        if ($Hostname -match '^(?i)P\d{3}(JBS|JN|GA)') {
-            return "domibco.com.pe/MIBANCO/Equipos/PcAgencias/JefesOficina"
-        }
+    # 2. PCs Agencias con roles registrados: P[Nro Agencia][Cargo][Nro Orden]
+    # Jefes de Oficina (JBS, JN, GA)
+    if ($hostUpper -match '^P\d{3}(JBS|JN|GA)') {
+        return "domibco.com.pe/MIBANCO/Equipos/PcAgencias/JefesOficina"
+    }
 
-        # Si es de agencias con rol Cajeros (RBS, RP)
-        if ($Hostname -match '^(?i)P\d{3}(RBS|RP)') {
-            return "domibco.com.pe/MIBANCO/Equipos/PcAgencias/Cajeros"
-        }
+    # Cajeros (RBS, RP)
+    if ($hostUpper -match '^P\d{3}(RBS|RP)') {
+        return "domibco.com.pe/MIBANCO/Equipos/PcAgencias/Cajeros"
+    }
 
-        # Si inicia con P12 (Oficina Principal: P12...)
-        # Las agencias usan 3 dígitos (ej: P012, P189), P12 corresponde a Oficina Principal
-        if ($Hostname -match '^(?i)P12(?!\d[A-Z])') {
-            return "domibco.com.pe/MIBANCO/Equipos/PcOficinaPrincipal/Win10"
-        }
-
-        # Si es otra PC que comienza con número de agencia (P189, P019, P006, etc.): Analistas y Otros
-        if ($Hostname -match '^(?i)P\d{3}') {
-            return "domibco.com.pe/MIBANCO/Equipos/PcAgencias/Analistas"
-        }
-
-        # Cualquier otra PC que empiece con P12
-        if ($Hostname -match '^(?i)P12') {
-            return "domibco.com.pe/MIBANCO/Equipos/PcOficinaPrincipal/Win10"
-        }
-
-        # Demás PCs en Agencias
+    # Analistas (ADN, ABS, EBS, EDN, EDR, ECP)
+    if ($hostUpper -match '^P\d{3}(ADN|ABS|EBS|EDN|EDR|ECP)') {
         return "domibco.com.pe/MIBANCO/Equipos/PcAgencias/Analistas"
     }
 
+    # Ticketeras y Displays (TCK, DPL)
+    if ($hostUpper -match '^P\d{3}(TCK|DPL)') {
+        return "domibco.com.pe/MIBANCO/Equipos/PcTicketeras"
+    }
+
+    # 3. PCs Oficina Principal (P12*, excluyendo formato de agencia P12[digito][letra])
+    if ($hostUpper -match '^P12(?!\d[A-Z])') {
+        return "domibco.com.pe/MIBANCO/Equipos/PcOficinaPrincipal/Win10"
+    }
+
+    # Si no coincide con ninguna regla registrada
     return $null
 }
 
@@ -208,7 +233,8 @@ Write-Host " Criterio Marca   : HP = incluye HPIA | Dell/Lenovo = sin HPIA" -For
 Write-Host " Criterio Img HP  : Laptops y PCs = 10 evidencias (incluye BitLocker y HPIA)" -ForegroundColor Gray
 Write-Host " Criterio Img EXT : Laptops y PCs = 9 evidencias (incluye BitLocker)" -ForegroundColor Gray
 Write-Host " Criterio Subc    : Nombrada por el SIS o IVANTI" -ForegroundColor Gray
-Write-Host " Criterio OU      : Valida OU según Hostname (Laptops, P12, Agencias: Jefes/Cajeros/Analistas)" -ForegroundColor Gray
+Write-Host " Excepción Img    : Ticketeras y Displays no requieren evidencias" -ForegroundColor Gray
+Write-Host " Criterio OU      : Valida OU según reglas de Hostname (L12, P12, Agencias, TCK/DPL)" -ForegroundColor Gray
 Write-Host " Criterio Fecha   : Subcarpeta e Imágenes >= Fecha de Subida del Dominio" -ForegroundColor Gray
 Write-Host "==============================================================================" -ForegroundColor Cyan
 
@@ -331,10 +357,19 @@ foreach ($computer in $computers) {
 
             # Identificar tipo de equipo y lista exacta de nombres requeridos
             $tipoEquipo = "Otro"
+            $esTicketeraODisplay = $false
             $rutaBaseSeleccionada = $null
             $nombresRequeridos = @()
 
-            if ($computer.Name -like "L*") {
+            if ($computer.Name -match '^(?i)P\d{3}TCK') {
+                $tipoEquipo = "Ticketera"
+                $esTicketeraODisplay = $true
+            }
+            elseif ($computer.Name -match '^(?i)P\d{3}DPL') {
+                $tipoEquipo = "Display"
+                $esTicketeraODisplay = $true
+            }
+            elseif ($computer.Name -like "L*") {
                 $tipoEquipo = "Laptop"
                 $rutaBaseSeleccionada = $RutaEvidenciasLp
                 # Base Laptop (9 evidencias comunes): AD, AZURE, Bitlocker, DxDiag, INTUNE, Programas_1, Programas_2, Scan_PS, SCCM
@@ -368,7 +403,13 @@ foreach ($computer in $computers) {
             $estadoEvidencia = "Falta Carpeta"
             $rutaCompletaEvidencia = "N/A"
 
-            if (-not $rutaBaseSeleccionada) {
+            if ($esTicketeraODisplay) {
+                $tieneCarpetaPadre = "N/A"
+                $ultimaSubcarpeta = "[No requiere evidencias]"
+                $estadoEvidencia = "No Aplica"
+                $rutaCompletaEvidencia = "N/A"
+            }
+            elseif (-not $rutaBaseSeleccionada) {
                 $ultimaSubcarpeta = "[No inicia con L o P]"
                 $estadoEvidencia = "Prefijo no reconocido"
             }
@@ -493,7 +534,8 @@ foreach ($computer in $computers) {
                 }
             }
             elseif (-not $ouEsperada) {
-                $estadoOu = "No Definida"
+                $estadoOu = "Sin Regla"
+                $ouEsperada = "No existe una regla de OU para: $($computer.Name)"
             }
             else {
                 $estadoOu = "Sin OU"
@@ -554,8 +596,8 @@ if ($resultados.Count -eq 0) {
 $resultadosOrdenados = $resultados | Sort-Object Analista, FechaJoinAD -Descending
 
 # Encabezados con alineación fija limpia
-# Anchos calculados: Hostname(13), Tipo(7), Marca(6), FechaJoinAD(17), Analista(30), EstadoOU(11), EstadoEvidencia(26), UltimaSubcarpeta(25), Imagenes(10), FechaSubida(17), RutaEvidencia(Libre)
-$formatoCabecera = "{0,-13} {1,-7} {2,-6} {3,-17} {4,-30} {5,-11} {6,-26} {7,-25} {8,-10} {9,-17} {10}"
+# Anchos calculados: Hostname(13), Tipo(10), Marca(6), FechaJoinAD(17), Analista(30), EstadoOU(11), EstadoEvidencia(18), UltimaSubcarpeta(25), Imagenes(10), FechaSubida(17), RutaEvidencia(Libre)
+$formatoCabecera = "{0,-13} {1,-10} {2,-6} {3,-17} {4,-30} {5,-11} {6,-23} {7,-25} {8,-10} {9,-17} {10}"
 Write-Host ($formatoCabecera -f "Hostname", "Tipo", "Marca", "Fecha Join AD", "Analista", "Estado OU", "Estado Evidencia", "Última Subcarpeta", "Imágenes", "Fecha Subida", "Ruta Evidencia") -ForegroundColor Cyan
 Write-Host ($formatoCabecera -f "--------", "----", "-----", "-------------", "--------", "---------", "----------------", "------------------", "-------", "------------", "--------------") -ForegroundColor DarkCyan
 
@@ -563,7 +605,7 @@ foreach ($item in $resultadosOrdenados) {
     # 1. Hostname, Tipo, Marca, Fecha Join AD, Analista
     $textoFechaJoin = if ($item.FechaJoinAD) { $item.FechaJoinAD.ToString("yyyy-MM-dd HH:mm") } else { "-" }
     Write-Host ("{0,-13} " -f $item.Hostname) -NoNewline
-    Write-Host ("{0,-7} " -f $item.Tipo) -NoNewline
+    Write-Host ("{0,-10} " -f $item.Tipo) -NoNewline
     
     # Marca con color (Cyan para HP, DarkYellow para Otra)
     $colorMarca = if ($item.Marca -eq "HP") { "Cyan" } else { "DarkYellow" }
@@ -572,23 +614,27 @@ foreach ($item in $resultadosOrdenados) {
     Write-Host ("{0,-17} " -f $textoFechaJoin) -NoNewline
     Write-Host ("{0,-30} " -f $item.Analista) -NoNewline
 
-    # Estado OU con color (Green si Correcta, Red si Incorrecta/Sin OU)
-    $colorOu = if ($item.OuValida) { "Green" } else { "Red" }
+    # Estado OU con color (Green si Correcta, Yellow si Sin Regla, Red si Incorrecta/Sin OU)
+    $colorOu = if ($item.OuValida) { "Green" } elseif ($item.EstadoOu -eq "Sin Regla") { "Yellow" } else { "Red" }
     Write-Host ("{0,-11} " -f $item.EstadoOu) -ForegroundColor $colorOu -NoNewline
 
     # 2. Estado Evidencia con color
     $colorEstado = switch -Wildcard ($item.EstadoEvidencia) {
         "Con Evidencia" { "Green" }
+        "No Aplica" { "DarkCyan" }
         "Faltan Imágenes*" { "Yellow" }
         "Sin Evidencias*" { "Red" }
         "Carpeta*" { "DarkRed" }
         "Evidencia Antigua" { "Red" }
         default { "Red" }
     }
-    Write-Host ("{0,-26} " -f $item.EstadoEvidencia) -ForegroundColor $colorEstado -NoNewline
+    Write-Host ("{0,-23} " -f $item.EstadoEvidencia) -ForegroundColor $colorEstado -NoNewline
 
-    # 3. Última Subcarpeta (Verde si inicia con 'SIS-' o 'IVANTI-', Amarillo/Rojo si no cumple homologación, DarkRed si no hay/vacía)
-    if ($item.TieneCarpeta -eq "Sí" -and $item.UltimaSubcarpeta -and (-not $item.UltimaSubcarpeta.StartsWith("["))) {
+    # 3. Última Subcarpeta (Verde si inicia con 'SIS-' o 'IVANTI-', Amarillo/Rojo si no cumple homologación, DarkGray si No Aplica, DarkRed si no hay/vacía)
+    if ($item.EstadoEvidencia -eq "No Aplica") {
+        $colorSubcarpeta = "DarkGray"
+    }
+    elseif ($item.TieneCarpeta -eq "Sí" -and $item.UltimaSubcarpeta -and (-not $item.UltimaSubcarpeta.StartsWith("["))) {
         $colorSubcarpeta = if ($item.SubcarpetaHomologada) { "Green" } else { $ColorNoHomologado }
     }
     else {
@@ -596,8 +642,12 @@ foreach ($item in $resultadosOrdenados) {
     }
     Write-Host ("{0,-25} " -f $item.UltimaSubcarpeta) -ForegroundColor $colorSubcarpeta -NoNewline
 
-    # 4. Imágenes (ubicada después de Última Subcarpeta: Verde si completo, Rojo si 0/Esperadas, Amarillo si faltan)
-    if ($item.TieneCarpeta -eq "Sí" -and $item.UltimaSubcarpeta -ne "[Carpeta vacía]") {
+    # 4. Imágenes (ubicada después de Última Subcarpeta: Verde si completo, Rojo si 0/Esperadas, Amarillo si faltan, DarkGray si No Aplica)
+    if ($item.EstadoEvidencia -eq "No Aplica") {
+        $textoImg = "N/A"
+        $colorImg = "DarkGray"
+    }
+    elseif ($item.TieneCarpeta -eq "Sí" -and $item.UltimaSubcarpeta -ne "[Carpeta vacía]") {
         $textoImg = "$($item.CantImagenes)/$($item.ImagenesEsperadas)"
         $colorImg = if ($item.CumpleImagenes) {
             "Green"
@@ -615,8 +665,12 @@ foreach ($item in $resultadosOrdenados) {
     }
     Write-Host ("{0,-10} " -f $textoImg) -ForegroundColor $colorImg -NoNewline
 
-    # 5. Fecha de Subida de Carpeta con color (Rojo si es evidencia antigua/desfasada, Verde si válida)
-    if ($item.FechaSubidaEvidencia) {
+    # 5. Fecha de Subida de Carpeta con color (Rojo si es evidencia antigua/desfasada, Verde si válida, DarkGray si No Aplica)
+    if ($item.EstadoEvidencia -eq "No Aplica") {
+        $textoFecha = "N/A"
+        $colorFecha = "DarkGray"
+    }
+    elseif ($item.FechaSubidaEvidencia) {
         $textoFecha = $item.FechaSubidaEvidencia.ToString("yyyy-MM-dd HH:mm")
         $colorFecha = if ($item.EstadoEvidencia -eq "Evidencia Antigua") {
             "Red"
@@ -642,27 +696,32 @@ Write-Host "`n==================================================================
 $totalEquipos = $resultados.Count
 $laptops = @($resultados | Where-Object { $_.Tipo -eq "Laptop" }).Count
 $pcs = @($resultados | Where-Object { $_.Tipo -eq "PC" }).Count
+$ticketeras = @($resultados | Where-Object { $_.Tipo -eq "Ticketera" }).Count
+$displays = @($resultados | Where-Object { $_.Tipo -eq "Display" }).Count
 $totalHP = @($resultados | Where-Object { $_.EsHP }).Count
 $totalOtrasMarcas = $totalEquipos - $totalHP
 
 $equiposOuCorrecta = @($resultados | Where-Object { $_.OuValida }).Count
-$equiposOuIncorrecta = @($resultados | Where-Object { -not $_.OuValida }).Count
+$equiposOuSinRegla = @($resultados | Where-Object { $_.EstadoOu -eq "Sin Regla" }).Count
+$equiposOuIncorrecta = @($resultados | Where-Object { -not $_.OuValida -and $_.EstadoOu -ne "Sin Regla" }).Count
 
 $conEvidenciaValida = @($resultados | Where-Object { $_.TieneEvidenciaValida }).Count
 $conImagenesFaltantes = @($resultados | Where-Object { $_.EstadoEvidencia -like "Faltan Imágenes*" }).Count
 $sinEvidencias = @($resultados | Where-Object { $_.EstadoEvidencia -like "Sin Evidencias*" }).Count
 $conEvidenciaVieja = @($resultados | Where-Object { $_.EstadoEvidencia -eq "Evidencia Antigua" }).Count
 $sinCarpetaOVacia = @($resultados | Where-Object { $_.TieneCarpeta -eq "No" -or $_.UltimaSubcarpeta -eq "[Carpeta vacía]" }).Count
+$evidenciaNoAplica = @($resultados | Where-Object { $_.EstadoEvidencia -eq "No Aplica" }).Count
 $subcarpetasNoHomologadas = @($resultados | Where-Object { $_.TieneCarpeta -eq "Sí" -and $_.UltimaSubcarpeta -and (-not $_.UltimaSubcarpeta.StartsWith("[")) -and -not $_.SubcarpetaHomologada }).Count
 
-Write-Host " Total Equipos: $totalEquipos (Laptops: $laptops | PCs: $pcs)" -ForegroundColor Cyan
+Write-Host " Total Equipos: $totalEquipos (Laptops: $laptops | PCs: $pcs | Ticketeras: $ticketeras | Displays: $displays)" -ForegroundColor Cyan
 Write-Host " Marcas       : HP: $totalHP (exige HPIA) | Otras marcas (Dell/Lenovo/etc): $totalOtrasMarcas (sin HPIA)" -ForegroundColor Cyan
-Write-Host " Validación OU: Correctas: $equiposOuCorrecta | Incorrectas: $equiposOuIncorrecta" -ForegroundColor Cyan
+Write-Host " Validación OU: Correctas: $equiposOuCorrecta | Incorrectas: $equiposOuIncorrecta | Sin Regla: $equiposOuSinRegla" -ForegroundColor Cyan
 Write-Host "  -> Con Evidencia Completa (Fecha e Imágenes OK) : $conEvidenciaValida" -ForegroundColor Green
 Write-Host "  -> Faltan Imágenes (Fecha OK pero incompleta)   : $conImagenesFaltantes" -ForegroundColor Yellow
 Write-Host "  -> Sin Evidencias (Subcarpeta con 0 imágenes)   : $sinEvidencias" -ForegroundColor Red
 Write-Host "  -> Evidencia Antigua (Desfasada/Reutilizada)    : $conEvidenciaVieja" -ForegroundColor Red
 Write-Host "  -> Sin Carpeta / Carpeta Vacía                  : $sinCarpetaOVacia" -ForegroundColor DarkRed
+Write-Host "  -> No Aplica Evidencia (Ticketera / Display)    : $evidenciaNoAplica" -ForegroundColor DarkCyan
 
 $colorResumenNoHomologada = if ($subcarpetasNoHomologadas -gt 0) { $ColorNoHomologado } else { "Green" }
 Write-Host "  -> Subcarpeta sin prefijo SIS o IVANTI          : $subcarpetasNoHomologadas" -ForegroundColor $colorResumenNoHomologada
@@ -676,12 +735,22 @@ Write-Host "====================================================================
 
 if ($equiposOuIncorrecta -gt 0) {
     Write-Host "`n[!] ALERTA - EQUIPOS EN OU INCORRECTA EN AD ($equiposOuIncorrecta):" -ForegroundColor Yellow
-    foreach ($inc in ($resultados | Where-Object { -not $_.OuValida })) {
+    foreach ($inc in ($resultados | Where-Object { -not $_.OuValida -and $_.EstadoOu -ne "Sin Regla" })) {
         Write-Host "  - $($inc.Hostname) ($($inc.Tipo)): " -ForegroundColor Red -NoNewline
         Write-Host "Actual: " -ForegroundColor Gray -NoNewline
         Write-Host "'$($inc.OuActual)'" -ForegroundColor Red -NoNewline
         Write-Host " | Esperada: " -ForegroundColor Gray -NoNewline
         Write-Host "'$($inc.OuEsperada)'" -ForegroundColor Green
+    }
+    Write-Host "==============================================================================" -ForegroundColor DarkCyan
+}
+
+if ($equiposOuSinRegla -gt 0) {
+    Write-Host "`n[!] AVISO - EQUIPOS SIN REGLA DE OU DEFINIDA ($equiposOuSinRegla):" -ForegroundColor Yellow
+    foreach ($sr in ($resultados | Where-Object { $_.EstadoOu -eq "Sin Regla" })) {
+        Write-Host "  - [!] No existe una regla de OU para: $($sr.Hostname)" -ForegroundColor Yellow -NoNewline
+        Write-Host " ($($sr.Tipo)) | Actual: " -ForegroundColor Gray -NoNewline
+        Write-Host "'$($sr.OuActual)'" -ForegroundColor DarkYellow
     }
     Write-Host "==============================================================================" -ForegroundColor DarkCyan
 }

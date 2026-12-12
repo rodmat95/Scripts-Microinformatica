@@ -1,0 +1,3 @@
+powershell.exe -ExecutionPolicy Bypass -NoProfile -Command "CLS; .\Validar-EvidenciasJoinAD.ps1; .\Validar-DeviceIntune.ps1 -RutaCsv C:\TEMP\ReporteJoinAD.csv"
+
+powershell.exe -ExecutionPolicy Bypass -NoProfile -Command "CLS; .\Validar-EvidenciasJoinAD.ps1; .\Validar-DeviceIntune.ps1 -RutaCsv C:\TEMP\ReporteJoinAD.csv; .\Abrir-RutasRed.ps1"

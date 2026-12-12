@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$Dato
 )
 
@@ -6,9 +6,26 @@ if ([string]::IsNullOrWhiteSpace($Dato)) {
     $Dato = Read-Host "Matricula" 
 }
 
-# * Importar el módulo solo si no está presente en la sesión actual
+# * ==============================================================================
+# * VALIDACIÓN E IMPORTACIÓN RESILIENTE DEL MÓDULO ACTIVE DIRECTORY
+# * ==============================================================================
+if (-not (Get-Module -ListAvailable -Name ActiveDirectory)) {
+    Write-Host "`n[ERROR] El módulo 'ActiveDirectory' no está instalado en este equipo." -ForegroundColor Red
+    Write-Host "Instala RSAT: Active Directory Domain Services Tools para continuar.`n" -ForegroundColor Yellow
+    return
+}
+
 if (-not (Get-Module -Name ActiveDirectory)) {
-    Import-Module ActiveDirectory -UseWindowsPowerShell
+    try {
+        if ($PSVersionTable.PSVersion.Major -ge 7) {
+            Import-Module ActiveDirectory -UseWindowsPowerShell -ErrorAction Stop
+        } else {
+            Import-Module ActiveDirectory -ErrorAction Stop
+        }
+    } catch {
+        Write-Host "`n[!] Error al cargar el módulo ActiveDirectory: $($_.Exception.Message)`n" -ForegroundColor Red
+        return
+    }
 }
 
 $User = Get-ADUser -Filter "SamAccountName -eq '$Dato' -or Initials -eq '$Dato'" -Properties DisplayName

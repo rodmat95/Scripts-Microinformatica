@@ -1,8 +1,8 @@
 <#
     Search-ADObject.ps1
-    Version: 1.0
+    Version: 1.1
     Utilidad modular e inteligente de consultas y operaciones en Active Directory
-    (Usuarios y Dispositivos)
+    (Usuarios, Agencias y Dispositivos)
 #>
 
 [CmdletBinding()]
@@ -12,6 +12,9 @@ param (
 
     [Parameter()]
     [switch]$Usuario,
+
+    [Parameter()]
+    [switch]$Agencia,
 
     [Parameter()]
     [switch]$Equipo,
@@ -27,23 +30,24 @@ param (
 )
 
 # * ==============================================================================
-# * 1. COMPROBACIÓN E IMPORTACIÓN RESILIENTE DEL MÓDULO ACTIVE DIRECTORY
+# * 1. VALIDACIÓN E IMPORTACIÓN RESILIENTE DEL MÓDULO ACTIVE DIRECTORY
 # * ==============================================================================
-$ADModule = Get-Module -ListAvailable -Name ActiveDirectory
-if (-not $ADModule) {
-    Write-Host ""
-    Write-Host "[ERROR FATAL] El módulo ActiveDirectory no está instalado en este equipo." -ForegroundColor Red
-    Write-Host "Ejecuta 'Install-RSAT.ps1' para instalar las herramientas de Active Directory." -ForegroundColor Yellow
-    exit 1
+if (-not (Get-Module -ListAvailable -Name ActiveDirectory)) {
+    Write-Host "`n[ERROR] El módulo 'ActiveDirectory' no está instalado en este equipo." -ForegroundColor Red
+    Write-Host "Instala RSAT: Active Directory Domain Services Tools para continuar.`n" -ForegroundColor Yellow
+    return
 }
 
 if (-not (Get-Module -Name ActiveDirectory)) {
     try {
-        Import-Module ActiveDirectory -UseWindowsPowerShell -ErrorAction Stop
-        Write-Host "[+] Módulo ActiveDirectory cargado correctamente." -ForegroundColor Green
+        if ($PSVersionTable.PSVersion.Major -ge 7) {
+            Import-Module ActiveDirectory -UseWindowsPowerShell -ErrorAction Stop
+        } else {
+            Import-Module ActiveDirectory -ErrorAction Stop
+        }
     } catch {
-        Write-Host "[!] Error al cargar el módulo ActiveDirectory: $($_.Exception.Message)" -ForegroundColor Red
-        exit 1
+        Write-Host "`n[!] Error al cargar el módulo ActiveDirectory: $($_.Exception.Message)`n" -ForegroundColor Red
+        return
     }
 }
 
@@ -52,7 +56,6 @@ if (-not (Get-Module -Name ActiveDirectory)) {
 # * ==============================================================================
 $DomainContext = Get-ADDomain
 $DomainDN = $DomainContext.DistinguishedName
-$DomainNetBIOS = $DomainContext.NetBIOSName
 
 $OU_Laptop = "OU=Laptop,OU=PcOficinaPrincipal,OU=Equipos,OU=MIBANCO,$DomainDN"
 $OU_Win10 = "OU=Win10,OU=PcOficinaPrincipal,OU=Equipos,OU=MIBANCO,$DomainDN"
@@ -219,7 +222,7 @@ function Show-ADUserDetails {
 
     $props = @(
         'sAMAccountName', 'displayName', 'title', 'physicalDeliveryOfficeName',
-        'department', 'division', 'mail', 'mobile', 'telephoneNumber',
+        'department', 'division', 'company', 'mail', 'mobile', 'telephoneNumber',
         'LockedOut', 'Enabled', 'msDS-UserPasswordExpiryTimeComputed',
         'PasswordNeverExpires', 'AccountExpirationDate', 'whenCreated',
         'whenChanged', 'lastLogonDate', 'DistinguishedName'
@@ -257,7 +260,8 @@ function Show-ADUserDetails {
     $tel = if ($u.mobile) { $u.mobile } elseif ($u.telephoneNumber) { $u.telephoneNumber } else { "No registrado" }
     $divDept = if ($u.division) { $u.division } elseif ($u.department) { $u.department } else { "No registrado" }
     $oficina = if ($u.physicalDeliveryOfficeName) { $u.physicalDeliveryOfficeName } else { "No registrado" }
-    $puesto = if ($u.title) { $u.title } else { "No registrado" }
+    $cargo = if ($u.title) { $u.title } else { "No registrado" }
+    $organizacion = if ($u.company) { $u.company } else { "No registrado" }
     $correo = if ($u.mail) { $u.mail } else { "No registrado" }
     $creado = if ($u.whenCreated) { $u.whenCreated.ToString("dd/MM/yyyy HH:mm:ss") } else { "N/A" }
     $modificado = if ($u.whenChanged) { $u.whenChanged.ToString("dd/MM/yyyy HH:mm:ss") } else { "N/A" }
@@ -269,11 +273,12 @@ function Show-ADUserDetails {
     Write-Host "======================================================================" -ForegroundColor Cyan
     Write-Host ("  Matrícula           : {0}" -f $u.sAMAccountName) -ForegroundColor White
     Write-Host ("  Nombre Completo     : {0}" -f $u.displayName) -ForegroundColor White
-    Write-Host ("  Puesto              : {0}" -f $puesto)
-    Write-Host ("  Oficina / Sucursal  : {0}" -f $oficina)
-    Write-Host ("  División / Área     : {0}" -f $divDept)
+    Write-Host ("  Cargo               : {0}" -f $cargo)
+    Write-Host ("  Oficina             : {0}" -f $oficina)
+    #Write-Host ("  Departamento        : {0}" -f $divDept)
+    Write-Host ("  Organización        : {0}" -f $organizacion)
     Write-Host ("  Correo Electrónico  : {0}" -f $correo)
-    Write-Host ("  Móvil / Teléfono    : {0}" -f $tel)
+    Write-Host ("  Teléfono            : {0}" -f $tel)
     
     # Estados con color destacado
     Write-Host "  Estado Bloqueo      : " -NoNewline
@@ -292,10 +297,10 @@ function Show-ADUserDetails {
     
     Write-Host ("  Vence Contraseña    : {0}" -f $pwdExpires)
     Write-Host ("  Vence Cuenta        : {0}" -f $acctExpires)
+    Write-Host ("  Ubicación Actual OU : {0}" -f (ConvertTo-FriendlyOUPath -DistinguishedName $u.DistinguishedName)) -ForegroundColor DarkGray
     Write-Host ("  Fecha de Creación   : {0}" -f $creado)
     Write-Host ("  Última Modificación : {0}" -f $modificado)
-    Write-Host ("  Último Logon        : {0}" -f $ultimoLogon)
-    Write-Host ("  OU / Contenedor     : {0}" -f (ConvertTo-FriendlyOUPath -DistinguishedName $u.DistinguishedName)) -ForegroundColor DarkGray
+    #Write-Host ("  Último Logon        : {0}" -f $ultimoLogon)
     Write-Host "======================================================================" -ForegroundColor Cyan
     Write-Host ""
 }
@@ -364,6 +369,142 @@ function Find-ADUser {
 
         Write-Host "[!] Opción no válida. Ingresa un número entre 1 y $($usuarios.Count)." -ForegroundColor Red
     }
+}
+
+function Find-ADUserByAgency {
+    param (
+        [string]$Criterio
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Criterio)) {
+        $Criterio = Read-Host "Ingresa N° de Agencia (ej: 189, 024) o Nombre (ej: Piura, BN)"
+    }
+
+    $criterioLimpio = $Criterio.Trim().Trim('()')
+    if ([string]::IsNullOrWhiteSpace($criterioLimpio)) {
+        Write-Host "[!] No se especificó ningún criterio de agencia." -ForegroundColor Yellow
+        return $null
+    }
+
+    $esNumero = $criterioLimpio -match '^\d+$'
+    $codigoAgencia = $null
+
+    if ($esNumero) {
+        # * En MiBanco las agencias siempre tienen 3 dígitos; se normaliza con ceros a la izquierda (ej: 1 -> 001, 24 -> 024)
+        $codigoAgencia = $criterioLimpio.PadLeft(3, '0')
+        if ($criterioLimpio -ne $codigoAgencia) {
+            Write-Host "`n[*] Código ingresado '$criterioLimpio' normalizado a 3 dígitos: '$codigoAgencia'." -ForegroundColor DarkCyan
+        }
+        Write-Host "[*] Buscando usuarios de la agencia '$codigoAgencia' en Active Directory..." -ForegroundColor Gray
+        $filtro = "physicalDeliveryOfficeName -like '*$codigoAgencia*'"
+    } else {
+        # * Búsqueda textual inteligente con comodín *Nombre* para coincidencias parciales (ej: Piura, BN)
+        $terminoBusqueda = $criterioLimpio.Trim('*')
+        $criterioEscapado = $terminoBusqueda.Replace("'", "''")
+        Write-Host "`n[*] Buscando agencias que coincidan con '*$terminoBusqueda*' en Active Directory..." -ForegroundColor Gray
+        $filtro = "physicalDeliveryOfficeName -like '*$criterioEscapado*'"
+    }
+
+    $props = @(
+        'sAMAccountName', 'displayName', 'title', 'physicalDeliveryOfficeName',
+        'Enabled', 'LockedOut', 'mail', 'telephoneNumber', 'mobile', 'DistinguishedName'
+    )
+
+    $usuarios = @(Get-ADUser -Filter $filtro -Properties $props -ErrorAction SilentlyContinue)
+
+    # * Si es búsqueda numérica, filtrar estrictamente por el código de 3 dígitos entre paréntesis "(001)"
+    if ($esNumero -and $usuarios.Count -gt 0) {
+        $patronRegex = "\($codigoAgencia\)"
+        $coincidentesExactos = @($usuarios | Where-Object { $_.physicalDeliveryOfficeName -match $patronRegex })
+        if ($coincidentesExactos.Count -gt 0) {
+            $usuarios = $coincidentesExactos
+        } else {
+            # ! En caso de que la agencia esté registrada sin paréntesis en AD, validar con límites de palabra
+            $usuarios = @($usuarios | Where-Object { $_.physicalDeliveryOfficeName -match "\b$codigoAgencia\b" })
+        }
+    }
+
+    $criterioReporte = if ($esNumero) { $codigoAgencia } else { $terminoBusqueda }
+
+    if ($usuarios.Count -eq 0) {
+        Write-Host "[!] No se encontraron usuarios para la agencia ingresada ('$criterioReporte')." -ForegroundColor Yellow
+        return $null
+    }
+
+    # * Detectar agencias únicas encontradas
+    $agencias = @($usuarios | ForEach-Object { $_.physicalDeliveryOfficeName } | Select-Object -Unique | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Sort-Object)
+    $agenciasAMostrar = $agencias
+
+    # * Si hay más de una agencia coincidente (ej: Piura y Piura Matriz, o múltiples BN)
+    if ($agencias.Count -gt 1) {
+        Write-Host ""
+        Write-Host "==========================================================================================================" -ForegroundColor Cyan
+        Write-Host ("  BÚSQUEDA INTELIGENTE: Se encontraron {0} agencias con '{1}' ({2} usuarios en total)" -f $agencias.Count, $criterioReporte, $usuarios.Count) -ForegroundColor Yellow
+        Write-Host "==========================================================================================================" -ForegroundColor Cyan
+        for ($a = 0; $a -lt $agencias.Count; $a++) {
+            $cant = @($usuarios | Where-Object { $_.physicalDeliveryOfficeName -eq $agencias[$a] }).Count
+            Write-Host ("  [{0}] {1} ({2} usuarios)" -f ($a + 1), $agencias[$a], $cant) -ForegroundColor Cyan
+        }
+
+        Write-Host ""
+        $selAg = Read-Host "Ingresa el N° de agencia para ver solo esa (1-$($agencias.Count)) o presiona Enter para ver TODAS"
+        if ($selAg -match '^\d+$' -and [int]$selAg -ge 1 -and [int]$selAg -le $agencias.Count) {
+            $agenciasAMostrar = @($agencias[[int]$selAg - 1])
+        }
+    }
+
+    # * Lista acumulada de usuarios presentados con numeración continua
+    $usuariosPresentados = @()
+    $indiceGlobal = 1
+
+    foreach ($agenciaActual in $agenciasAMostrar) {
+        # * Filtrar usuarios de esta agencia y ordenar por Cargo (title) y luego por Nombre
+        $usuariosAgencia = @($usuarios | Where-Object { $_.physicalDeliveryOfficeName -eq $agenciaActual } |
+            Sort-Object -Property @{ Expression = { if ([string]::IsNullOrWhiteSpace($_.title)) { "ZZZ" } else { $_.title } } }, displayName)
+
+        Write-Host ""
+        Write-Host "==========================================================================================================" -ForegroundColor Cyan
+        Write-Host ("  AGENCIA: {0}" -f $agenciaActual) -ForegroundColor Yellow
+        Write-Host ("  Total de personal: {0} (Ordenados por Cargo)" -f $usuariosAgencia.Count) -ForegroundColor White
+        Write-Host "==========================================================================================================" -ForegroundColor Cyan
+        Write-Host ("{0,-4} | {1,-34} | {2,-12} | {3,-34} | {4}" -f "N°", "CARGO", "MATRÍCULA", "NOMBRE COMPLETO", "ESTADO") -ForegroundColor Yellow
+        Write-Host ("-" * 106) -ForegroundColor DarkGray
+
+        foreach ($u in $usuariosAgencia) {
+            $cargo = if ($u.title) { $u.title } else { "No registrado" }
+            $cargoFormateado = if ($cargo.Length -gt 34) { $cargo.Substring(0, 31) + "..." } else { $cargo }
+
+            $nombre = if ($u.displayName) { $u.displayName } else { $u.sAMAccountName }
+            $nombreFormateado = if ($nombre.Length -gt 34) { $nombre.Substring(0, 31) + "..." } else { $nombre }
+
+            Write-Host ("[{0,2}] | {1,-34} | {2,-12} | {3,-34} | " -f $indiceGlobal, $cargoFormateado, $u.sAMAccountName, $nombreFormateado) -NoNewline
+
+            if (-not $u.Enabled) {
+                Write-Host "DESHABILITADO" -ForegroundColor Red
+            } elseif ($u.LockedOut) {
+                Write-Host "BLOQUEADO" -ForegroundColor Red
+            } else {
+                Write-Host "Activo" -ForegroundColor Green
+            }
+
+            $usuariosPresentados += $u
+            $indiceGlobal++
+        }
+        Write-Host ("-" * 106) -ForegroundColor DarkGray
+    }
+
+    # * Opción interactiva para consultar la ficha completa de cualquier usuario de la lista
+    if ($usuariosPresentados.Count -gt 0) {
+        Write-Host ""
+        $seleccion = Read-Host "Ingresa el N° de usuario para ver su ficha completa (1-$($usuariosPresentados.Count)) o Enter para continuar"
+        if ($seleccion -match '^\d+$' -and [int]$seleccion -ge 1 -and [int]$seleccion -le $usuariosPresentados.Count) {
+            $elegido = $usuariosPresentados[[int]$seleccion - 1]
+            Show-ADUserDetails -User $elegido
+            return $elegido
+        }
+    }
+
+    return $usuariosPresentados
 }
 
 # * ==============================================================================
@@ -451,7 +592,6 @@ function Show-ADComputerDetails {
     
     Write-Host ("  Subido por          : {0}" -f $creador)
     Write-Host ("  Ubicación Actual OU : {0}" -f $ouLegible)
-    Write-Host ("  DistinguishedName   : {0}" -f $c.DistinguishedName) -ForegroundColor DarkGray
     Write-Host ("  Sistema Operativo   : {0}" -f $soComercial)
     Write-Host ("  Fecha de Creación   : {0}" -f $creado)
     Write-Host ("  Última Modificación : {0}" -f $modificado)
@@ -662,29 +802,40 @@ function Show-MainMenu {
         Write-Host "======================================================================" -ForegroundColor Cyan
         Write-Host "           HERRAMIENTAS INTELIGENTES DE ACTIVE DIRECTORY              " -ForegroundColor Yellow
         Write-Host "======================================================================" -ForegroundColor Cyan
-        Write-Host "  [1] Consultar Usuario   (Matrícula, Nombre, Correo)"
-        Write-Host "  [2] Desbloquear Usuario (Solo desbloqueo de cuenta)"
-        Write-Host "  [3] Consultar Equipo    (Hostname, Serie)"
-        Write-Host "  [4] Mover Equipo a OU   (Auto-Habilita si está inactivo)"
-        Write-Host "  [5] Desactivar Equipo   (Deshabilita y mueve a Desactivados)"
+        Write-Host "  [1] Consultar Usuario    (Matrícula, Nombre, Correo)"
+        Write-Host "  [2] Desbloquear Usuario  (Solo desbloqueo de cuenta)"
+        Write-Host "  [3] Consultar Equipo     (Hostname, Serie)"
+        Write-Host "  [4] Mover Equipo a OU    (Auto-Habilita si está inactivo)"
+        Write-Host "  [5] Desactivar Equipo    (Deshabilita y mueve a Desactivados)"
+        Write-Host "  [6] Buscar por Agencia   (Búsqueda por N° o Nombre de Agencia)"
         Write-Host "  [0] Salir"
         Write-Host "======================================================================" -ForegroundColor Cyan
 
-        $opcion = Read-Host "Selecciona una opción [0-5]"
+        $opcion = Read-Host "Selecciona una opción [0-6]"
 
         switch ($opcion) {
-            '1' { Find-ADUser; break }
+            '1' { $null = Find-ADUser; break }
             '2' { Unlock-ADUser; break }
-            '3' { Find-ADComputer; break }
+            '3' { $null = Find-ADComputer; break }
             '4' { Move-ADComputer; break }
             '5' { Disable-ADComputer; break }
+            '6' { $null = Find-ADUserByAgency; break }
             '0' {
                 Write-Host "`nSaliendo del programa. ¡Hasta pronto!`n" -ForegroundColor Green
                 return
             }
             default {
-                Write-Host "[!] Opción inválida. Elige un número del 0 al 5." -ForegroundColor Red
+                Write-Host "[!] Opción inválida. Elige un número del 0 al 6." -ForegroundColor Red
+                continue
             }
+        }
+
+        # * Preguntar si desea volver al menú principal o finalizar
+        Write-Host ""
+        $volver = Read-Host "¿Deseas volver al menú principal? [S]í / [N]o para salir"
+        if ($volver.Trim() -notmatch '^[sS]') {
+            Write-Host "`nSesión finalizada. ¡Hasta pronto!`n" -ForegroundColor Green
+            return
         }
     }
 }
@@ -694,11 +845,13 @@ function Show-MainMenu {
 # * ==============================================================================
 
 if ($Usuario) {
-    Find-ADUser -Criterio $Termino
+    $null = Find-ADUser -Criterio $Termino
+} elseif ($Agencia) {
+    $null = Find-ADUserByAgency -Criterio $Termino
 } elseif ($Desbloquear) {
     Unlock-ADUser -Criterio $Termino
 } elseif ($Equipo) {
-    Find-ADComputer -Criterio $Termino
+    $null = Find-ADComputer -Criterio $Termino
 } elseif ($MoverEquipo) {
     Move-ADComputer -Criterio $Termino
 } elseif ($DesactivarEquipo) {
@@ -707,7 +860,7 @@ if ($Usuario) {
     # * Si solo se pasó un término sin switches, intentar buscar usuario y si no equipo
     $resUser = Find-ADUser -Criterio $Termino
     if (-not $resUser) {
-        Find-ADComputer -Criterio $Termino
+        $null = Find-ADComputer -Criterio $Termino
     }
 } else {
     Show-MainMenu

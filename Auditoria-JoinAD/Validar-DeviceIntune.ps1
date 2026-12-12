@@ -661,10 +661,23 @@ end {
     }
     elseif ($ConsultarAD) {
         if (-not (Get-Module -ListAvailable -Name ActiveDirectory)) {
-            Write-Error "El módulo 'ActiveDirectory' no está instalado en este equipo para la opción -ConsultarAD."
+            Write-Host "`n[ERROR] El módulo 'ActiveDirectory' no está instalado en este equipo para la opción -ConsultarAD." -ForegroundColor Red
+            Write-Host "Instala RSAT: Active Directory Domain Services Tools para continuar.`n" -ForegroundColor Yellow
             return
         }
-        Import-Module ActiveDirectory -ErrorAction SilentlyContinue
+
+        if (-not (Get-Module -Name ActiveDirectory)) {
+            try {
+                if ($PSVersionTable.PSVersion.Major -ge 7) {
+                    Import-Module ActiveDirectory -UseWindowsPowerShell -ErrorAction Stop
+                } else {
+                    Import-Module ActiveDirectory -ErrorAction Stop
+                }
+            } catch {
+                Write-Host "`n[!] Error al cargar el módulo ActiveDirectory: $($_.Exception.Message)`n" -ForegroundColor Red
+                return
+            }
+        }
 
         $infoRango = Get-DateRangeCriteria -InicioManual $FechaInicioManual -FinManual $FechaFinManual
         Write-Host "`nConsultando equipos creados en Active Directory..." -ForegroundColor Cyan
