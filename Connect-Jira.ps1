@@ -1,11 +1,14 @@
-﻿<#
+<#
 * ==============================================================================
 * CAMPOS PERSONALIZADOS (CUSTOM FIELDS) DE JIRA:
 *   customfield_11298 = "Nombre del Usuario Afectado"
 *   customfield_11300 = "Usuario Solicitante"
 *   customfield_11275 = "Nº Anexo y/o Celular"
 *   customfield_34404 = "Nombre de Equipo"
-*   customfield_11299 = "Encargado de la Atención" (Analista)
+*   customfield_11299 = "Encargado de la Atención"
+*   customfield_13701 = "<Categoria Cierre - Incidencias>"
+*   customfield_13700 = "<Categoria Cierre - Requerimientos>"
+*   customfield_34049 = "Equipo asignado a"
 * ==============================================================================
 #>
 
@@ -200,6 +203,204 @@ function Set-JiraPassword {
     }
 }
 
+function Resolve-JiraSession {
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory = $false)]
+        $Session
+    )
+
+    if ($Session) {
+        return $Session
+    }
+
+    $activeSession = Get-JiraSession
+    if (-not $activeSession) {
+        throw "No se pudo conectar a Jira."
+    }
+
+    return $activeSession
+}
+
+function Invoke-JiraApi {
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory = $true)]
+        [string]$Endpoint,
+
+        [Parameter(Mandatory = $false)]
+        [ValidateSet("Get", "Post", "Put", "Delete")]
+        [string]$Method = "Get",
+
+        [Parameter(Mandatory = $false)]
+        [object]$Body,
+
+        [Parameter(Mandatory = $false)]
+        [int]$JsonDepth = 10,
+
+        [Parameter(Mandatory = $false)]
+        $Session
+    )
+
+    $activeSession = Resolve-JiraSession -Session $Session
+
+    $uri = if ($Endpoint -match '^https?://') {
+        $Endpoint
+    } else {
+        "$($BaseUrl.TrimEnd('/'))/$($Endpoint.TrimStart('/'))"
+    }
+
+    $params = @{
+        Uri         = $uri
+        Method      = $Method
+        WebSession  = $activeSession
+        ErrorAction = "Stop"
+    }
+
+    if ($PSBoundParameters.ContainsKey("Body") -and $null -ne $Body) {
+        $jsonBody = if ($Body -is [string]) {
+            $Body
+        } else {
+            $Body | ConvertTo-Json -Depth $JsonDepth
+        }
+
+        # Enviar siempre en UTF-8 para preservar tildes y caracteres especiales en JQL/campos
+        $params.ContentType = "application/json; charset=utf-8"
+        $params.Body        = [System.Text.Encoding]::UTF8.GetBytes($jsonBody)
+    }
+
+    return Invoke-RestMethod @params
+}
+
+function Invoke-JiraJqlSearch {
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory = $true)]
+        [string]$Jql,
+
+        [Parameter(Mandatory = $false)]
+        [string[]]$Fields,
+
+        [Parameter(Mandatory = $false)]
+        [string[]]$Expand,
+
+        [Parameter(Mandatory = $false)]
+        [int]$PageSize = 100,
+
+        [Parameter(Mandatory = $false)]
+        [int]$MaxItems = 0,
+
+        [Parameter(Mandatory = $false)]
+        $Session
+    )
+
+    $activeSession = Resolve-JiraSession -Session $Session
+    $issues = [System.Collections.Generic.List[object]]::new()
+    $startAt = 0
+
+    do {
+        $limitePagina = if ($MaxItems -gt 0) {
+            [math]::Min($PageSize, $MaxItems - $issues.Count)
+        } else {
+            $PageSize
+        }
+
+        if ($limitePagina -le 0) {
+            break
+        }
+
+        $body = @{
+            jql        = $Jql
+            startAt    = $startAt
+            maxResults = $limitePagina
+        }
+
+        if ($Fields -and $Fields.Count -gt 0) {
+            $body.fields = $Fields
+        }
+
+        if ($Expand -and $Expand.Count -gt 0) {
+            $body.expand = $Expand
+        }
+
+        $respuesta = Invoke-JiraApi `
+            -Endpoint "/rest/api/2/search" `
+            -Method Post `
+            -Body $body `
+            -Session $activeSession
+
+        $pagina = @($respuesta.issues | Where-Object { $null -ne $_ })
+        foreach ($issue in $pagina) {
+            $issues.Add($issue)
+        }
+
+        $startAt += $pagina.Count
+        $total = if ($null -ne $respuesta.total) { [int]$respuesta.total } else { $startAt }
+
+    } while (
+        $pagina.Count -gt 0 -and
+        $startAt -lt $total -and
+        ($MaxItems -le 0 -or $issues.Count -lt $MaxItems)
+    )
+
+    return $issues.ToArray()
+}
+
+function Invoke-JiraPaginatedGet {
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory = $true)]
+        [string]$Endpoint,
+
+        [Parameter(Mandatory = $true)]
+        [string]$ItemsProperty,
+
+        [Parameter(Mandatory = $false)]
+        [int]$PageSize = 100,
+
+        [Parameter(Mandatory = $false)]
+        [int]$MaxItems = 0,
+
+        [Parameter(Mandatory = $false)]
+        $Session
+    )
+
+    $activeSession = Resolve-JiraSession -Session $Session
+    $resultados = [System.Collections.Generic.List[object]]::new()
+    $startAt = 0
+    $separador = if ($Endpoint -match '\?') { '&' } else { '?' }
+
+    do {
+        $limitePagina = if ($MaxItems -gt 0) {
+            [math]::Min($PageSize, $MaxItems - $resultados.Count)
+        } else {
+            $PageSize
+        }
+
+        if ($limitePagina -le 0) {
+            break
+        }
+
+        $endpointPagina = "${Endpoint}${separador}startAt=$startAt&maxResults=$limitePagina"
+        $respuesta = Invoke-JiraApi -Endpoint $endpointPagina -Method Get -Session $activeSession
+
+        $pagina = @($respuesta.$ItemsProperty | Where-Object { $null -ne $_ })
+        foreach ($item in $pagina) {
+            $resultados.Add($item)
+        }
+
+        $startAt += $pagina.Count
+        $total = if ($null -ne $respuesta.total) { [int]$respuesta.total } else { $startAt }
+
+    } while (
+        $pagina.Count -gt 0 -and
+        $startAt -lt $total -and
+        ($MaxItems -le 0 -or $resultados.Count -lt $MaxItems)
+    )
+
+    return $resultados.ToArray()
+}
+
 # * ==============================================================================
 # * 2. FUNCIONES DE APOYO Y UTILIDADES
 # * ==============================================================================
@@ -233,9 +434,443 @@ function ConvertTo-JiraDate {
     }
 }
 
+function Get-JiraCategoriaCierre {
+
+    param(
+        [object]$Campo
+    )
+
+    if ($null -eq $Campo) {
+        return "[SIN CATEGORIA]"
+    }
+
+    # Convertir JSON si viene como texto
+    if ($Campo -is [string]) {
+
+        if ([string]::IsNullOrWhiteSpace($Campo)) {
+            return "[SIN CATEGORIA]"
+        }
+
+        try {
+            $Campo = $Campo | ConvertFrom-Json -ErrorAction Stop
+        }
+        catch {
+            return $Campo
+        }
+    }
+
+    $Partes = [System.Collections.Generic.List[string]]::new()
+
+    # Obtener categoria principal
+    if ($Campo.value) {
+
+        $Partes.Add([string]$Campo.value)
+
+    }
+    elseif ($Campo.name) {
+
+        $Partes.Add([string]$Campo.name)
+
+    }
+
+    # Obtener subcategoria
+    if ($Campo.child) {
+
+        if ($Campo.child.value) {
+
+            $Partes.Add([string]$Campo.child.value)
+
+        }
+        elseif ($Campo.child.name) {
+
+            $Partes.Add([string]$Campo.child.name)
+
+        }
+
+    }
+
+    # Alternativa para JSON con propiedad subcategory
+    if ($Campo.subcategory) {
+
+        if ($Campo.subcategory -is [string]) {
+
+            $Partes.Add($Campo.subcategory)
+
+        }
+        elseif ($Campo.subcategory.value) {
+
+            $Partes.Add([string]$Campo.subcategory.value)
+
+        }
+
+    }
+
+    if ($Partes.Count -eq 0) {
+        return "[SIN CATEGORIA]"
+    }
+
+    return ($Partes -join " - ")
+
+}
+
 # * ==============================================================================
 # * 3. FUNCIONES DE EJECUCIÓN (OPERATIVAS)
 # * ==============================================================================
+
+function Get-JiraTicketCustomFields {
+    [CmdletBinding()]
+    param (
+        [string]$Ticket = "SIS-2012351"
+    )
+
+    Write-Host ""
+    Write-Host "======================================================================" -ForegroundColor Cyan
+    Write-Host " CONSULTAR CUSTOM FIELDS DEL TICKET $Ticket" -ForegroundColor Yellow
+    Write-Host "======================================================================" -ForegroundColor Cyan
+
+    try {
+        # 1. Obtener todos los campos del ticket
+        $resultado = Invoke-JiraApi -Endpoint "/rest/api/2/issue/$($Ticket)?fields=*all&expand=names"
+
+        Write-Host "`n[OK] Ticket encontrado: $($resultado.key)" -ForegroundColor Green
+
+        # 3. Recorrer todos los campos personalizados
+        $lista = foreach ($propiedad in $resultado.fields.PSObject.Properties) {
+
+            $idCampo = $propiedad.Name
+
+            if ($idCampo -like "customfield_*") {
+
+                $nombreCampo = $resultado.names.$idCampo
+                $valorCampo = $propiedad.Value
+
+                # Convertir valores complejos a JSON
+                if ($null -eq $valorCampo) {
+                    $valorTexto = "[VACIO]"
+                }
+                elseif ($valorCampo -is [string]) {
+                    $valorTexto = $valorCampo
+                }
+                else {
+                    $valorTexto = $valorCampo |
+                        ConvertTo-Json -Depth 15 -Compress
+                }
+
+                [PSCustomObject]@{
+                    CustomField = $idCampo
+                    Nombre      = $nombreCampo
+                    Valor       = $valorTexto
+                }
+            }
+        }
+
+        # 4. Mostrar todos los campos
+        Write-Host ""
+        Write-Host "======================================================================" -ForegroundColor Cyan
+        Write-Host " LISTADO DE CUSTOM FIELDS " -ForegroundColor Yellow
+        Write-Host "======================================================================" -ForegroundColor Cyan
+
+        $lista |
+            Sort-Object CustomField |
+            Format-List CustomField, Nombre, Valor
+
+        # 5. Solicitar filtros mediante Read-Host
+        Write-Host ""
+        Write-Host "======================================================================" -ForegroundColor Cyan
+        Write-Host " BUSQUEDA PERSONALIZADA DE CUSTOM FIELDS " -ForegroundColor Yellow
+        Write-Host "======================================================================" -ForegroundColor Cyan
+
+        Write-Host ""
+        Write-Host "Deja el campo vacio para omitir ese filtro." -ForegroundColor DarkGray
+
+        $buscarNombre = Read-Host "Ingrese el NOMBRE del campo a buscar"
+        $buscarValor  = Read-Host "Ingrese el VALOR del campo a buscar"
+
+        # 6. Aplicar filtros dinamicos
+        $campoEncontrado = @($lista | Where-Object {
+
+            $coincideNombre = $true
+            $coincideValor  = $true
+
+            # Filtrar por Nombre
+            if (-not [string]::IsNullOrWhiteSpace($buscarNombre)) {
+                $coincideNombre = $_.Nombre -like "*$buscarNombre*"
+            }
+
+            # Filtrar por Valor
+            if (-not [string]::IsNullOrWhiteSpace($buscarValor)) {
+                $coincideValor = $_.Valor -like "*$buscarValor*"
+            }
+
+            $coincideNombre -and $coincideValor
+        })
+
+        # 7. Mostrar resultados
+        Write-Host ""
+        Write-Host "======================================================================" -ForegroundColor Cyan
+        Write-Host " RESULTADOS DE LA BUSQUEDA " -ForegroundColor Yellow
+        Write-Host "======================================================================" -ForegroundColor Cyan
+
+        if ($campoEncontrado.Count -gt 0) {
+
+            $campoEncontrado |
+                Format-List CustomField, Nombre, Valor
+
+            Write-Host "[OK] Se encontraron $($campoEncontrado.Count) campos." -ForegroundColor Green
+
+        }
+        else {
+            Write-Host "[!] No se encontraron campos con los filtros ingresados." -ForegroundColor Yellow
+        }
+
+        return
+    }
+    catch {
+        Write-Host "[!] Error consultando Jira: $($_.Exception.Message)" -ForegroundColor Red
+    }
+}
+
+function Get-JiraGDSAbiertos {
+    [CmdletBinding()]
+    param ()
+
+    Write-Host ""
+    Write-Host "======================================================================" -ForegroundColor Cyan
+    Write-Host " TICKETS GDS ABIERTOS INFORMADOS POR MI" -ForegroundColor Yellow
+    Write-Host "======================================================================" -ForegroundColor Cyan
+
+    # 1. Consulta JQL
+    $jql = @"
+project = GDS
+AND status not in (Resuelto, Cancelado, Entregado)
+AND reporter in (currentUser())
+ORDER BY updated DESC, created DESC
+"@
+
+    # 2. Campos necesarios
+    $campos = @(
+        "summary",
+        "status",
+        "reporter",
+        "customfield_34049",
+        "created",
+        "issuelinks"
+    )
+
+    $lista = @()
+
+    try {
+
+        Write-Host "`n[i] Consultando tickets GDS..." -ForegroundColor Cyan
+
+        # 3. Consultar todas las paginas
+        $issues = @(Invoke-JiraJqlSearch -Jql $jql -Fields $campos)
+
+        foreach ($issue in $issues) {
+
+                $f = $issue.fields
+
+                # ========================================
+                # TICKET GDS
+                # ========================================
+
+                $ticket = $issue.key
+
+                # ========================================
+                # RESUMEN
+                # ========================================
+
+                $resumen = $f.summary
+
+                # ========================================
+                # ESTADO
+                # ========================================
+
+                $estado = $f.status.name
+
+                # ========================================
+                # USUARIO INFORMADOR
+                # ========================================
+
+                $informador = "Sin informador"
+
+                if ($f.reporter) {
+
+                    if ($f.reporter.displayName) {
+                        $informador = $f.reporter.displayName
+                    }
+                    elseif ($f.reporter.name) {
+                        $informador = $f.reporter.name
+                    }
+
+                }
+
+                # ========================================
+                # EQUIPO ASIGNADO A
+                # customfield_34049
+                # ========================================
+
+                $equipo = "Sin equipo asignado"
+
+                $equipoRaw = $f.customfield_34049
+
+                if ($null -ne $equipoRaw) {
+
+                    if ($equipoRaw.displayName) {
+                        $equipo = $equipoRaw.displayName
+                    }
+                    elseif ($equipoRaw.name) {
+                        $equipo = $equipoRaw.name
+                    }
+                    elseif ($equipoRaw.value) {
+                        $equipo = $equipoRaw.value
+                    }
+                    elseif ($equipoRaw -is [string]) {
+                        $equipo = $equipoRaw
+                    }
+
+                }
+
+                # ========================================
+                # FECHA DE CREACION
+                # ========================================
+
+                $fechaCreacion = ""
+
+                if ($f.created) {
+
+                    $fechaCreacion = (
+                        [datetime]$f.created
+                    ).ToString("dd/MM/yyyy HH:mm")
+
+                }
+
+                # ========================================
+                # TICKETS ENLAZADOS
+                # ========================================
+
+                $ticketsEnlazados = @()
+
+                if ($f.issuelinks) {
+
+                    foreach ($link in $f.issuelinks) {
+
+                        if ($link.outwardIssue) {
+
+                            $ticketsEnlazados +=
+                                $link.outwardIssue.key
+
+                        }
+
+                        if ($link.inwardIssue) {
+
+                            $ticketsEnlazados +=
+                                $link.inwardIssue.key
+
+                        }
+
+                    }
+
+                }
+
+                $ticketsEnlazados = @(
+                    $ticketsEnlazados |
+                    Sort-Object -Unique
+                )
+
+                if ($ticketsEnlazados.Count -gt 0) {
+
+                    $enlazados = $ticketsEnlazados -join ", "
+
+                }
+                else {
+
+                    $enlazados = "Sin tickets enlazados"
+
+                }
+
+                # ========================================
+                # CREAR OBJETO RESULTADO
+                # ========================================
+
+                $lista += [PSCustomObject]@{
+
+                    Ticket        = $ticket
+                    Resumen       = $resumen
+                    Estado        = $estado
+                    Enlazados     = $enlazados
+                    Informador    = $informador
+                    Equipo        = $equipo
+                    FechaCreacion = $fechaCreacion
+
+                }
+
+            }
+
+        # ========================================
+        # VALIDAR RESULTADOS
+        # ========================================
+
+        if ($lista.Count -eq 0) {
+
+            Write-Host ""
+            Write-Host "[i] No tienes tickets GDS pendientes." -ForegroundColor Yellow
+
+            return
+        }
+
+        # ========================================
+        # MOSTRAR RESULTADOS
+        # ========================================
+
+        Write-Host ""
+        Write-Host "======================================================================" -ForegroundColor Cyan
+        Write-Host " RESULTADOS DE TICKETS GDS" -ForegroundColor Yellow
+        Write-Host "======================================================================" -ForegroundColor Cyan
+
+        foreach ($item in $lista) {
+
+            Write-Host ""
+            Write-Host "----------------------------------------------------------------------" -ForegroundColor DarkGray
+
+            Write-Host "Ticket GDS     : " -NoNewline
+            Write-Host $item.Ticket -ForegroundColor Yellow
+
+            Write-Host "Resumen        : $($item.Resumen)"
+
+            Write-Host "Estado         : " -NoNewline
+            Write-Host $item.Estado -ForegroundColor Cyan
+
+            Write-Host "Enlazados      : " -NoNewline
+            Write-Host $item.Enlazados -ForegroundColor Green
+
+            Write-Host "Informador     : $($item.Informador)"
+
+            Write-Host "Equipo asignado: " -NoNewline
+            Write-Host $item.Equipo -ForegroundColor Magenta
+
+            Write-Host "Fecha creacion : $($item.FechaCreacion)"
+
+        }
+
+        Write-Host ""
+        Write-Host "======================================================================" -ForegroundColor Cyan
+
+        Write-Host "[OK] Total de tickets GDS: $($lista.Count)" -ForegroundColor Green
+
+        Write-Host "======================================================================" -ForegroundColor Cyan
+
+        return
+
+    }
+    catch {
+
+        Write-Host ""
+        Write-Host "[!] Error consultando Jira:" -ForegroundColor Red
+        Write-Host $_.Exception.Message -ForegroundColor Red
+
+    }
+}
 
 function Invoke-GeneradorEncuestas {
     [CmdletBinding()]
@@ -252,14 +887,7 @@ function Invoke-GeneradorEncuestas {
     Write-Host "                GENERADOR DE ENCUESTAS DE SATISFACCIÓN                " -ForegroundColor Yellow
     Write-Host "======================================================================" -ForegroundColor Cyan
 
-    # * 1. Validar sesión existente o desencadenar conexión si se está desconectado
-    $session = Get-JiraSession
-    if (-not $session) {
-        Write-Host "[!] Operación cancelada: No se pudo conectar a Jira." -ForegroundColor Red
-        return
-    }
-
-    # * 2. Construir la consulta JQL con el filtro de fecha especificado
+    # * 1. Construir la consulta JQL con el filtro de fecha especificado
     $jql = @"
 project = SIS
 AND issuetype in ("Incidencias - Sistemas", "Requerimientos - Sistemas")
@@ -269,36 +897,25 @@ AND cf[11299] = $Analista
 ORDER BY resolved DESC
 "@
 
-    $body = @{
-        jql        = $jql
-        startAt    = 0
-        maxResults = 1000
-        fields     = @(
-            "summary",
-            "customfield_11298",
-            "customfield_11300"
-        )
-    } | ConvertTo-Json -Depth 10
+    $campos = @(
+        "summary",
+        "customfield_11298",
+        "customfield_11300"
+    )
 
     Write-Host "`n[i] Consultando tickets resueltos ($DescripcionPeriodo) para el analista '$Analista'..." -ForegroundColor Cyan
 
     try {
-        $resultado = Invoke-RestMethod `
-            -Uri "$BaseUrl/rest/api/2/search" `
-            -Method Post `
-            -ContentType "application/json" `
-            -Body $body `
-            -WebSession $session `
-            -ErrorAction Stop
+        $issues = @(Invoke-JiraJqlSearch -Jql $jql -Fields $campos)
 
-        if (-not $resultado.issues -or $resultado.issues.Count -eq 0) {
+        if ($issues.Count -eq 0) {
             Write-Host "`n[i] No se encontraron incidencias o requerimientos resueltos en $DescripcionPeriodo." -ForegroundColor Yellow
             return
         }
 
-        Write-Host "[OK] Se encontraron $($resultado.issues.Count) ticket(s) resuelto(s).`n" -ForegroundColor Green
+        Write-Host "[OK] Se encontraron $($issues.Count) ticket(s) resuelto(s).`n" -ForegroundColor Green
 
-        foreach ($issue in $resultado.issues) {
+        foreach ($issue in $issues) {
             $ticket = $issue.key
             $titulo = $issue.fields.summary
             $afectado = $issue.fields.customfield_11298
@@ -337,7 +954,7 @@ Detalles de la incidencia:
             Write-Host ""
         }
 
-        Write-Host "[FIN] Total de casos procesados: $($resultado.issues.Count)" -ForegroundColor Green
+        Write-Host "[FIN] Total de casos procesados: $($issues.Count)" -ForegroundColor Green
 
     } catch {
         Write-Host "[!] Error al consultar Jira: $($_.Exception.Message)" -ForegroundColor Red
@@ -418,6 +1035,829 @@ function Invoke-EncuestaSatisfaccionRango {
         -DescripcionPeriodo $descripcion
 }
 
+function Get-JiraTicketComments {
+
+    [CmdletBinding()]
+    param()
+
+    # 1. Solicitar ticket
+    $Ticket = (Read-Host "Ingrese el numero de ticket").Trim()
+
+    if ([string]::IsNullOrWhiteSpace($Ticket)) {
+        Write-Host "[!] Debe ingresar un ticket." -ForegroundColor Red
+        return
+    }
+
+    try {
+
+        # 2. Consultar todos los comentarios con paginacion
+        $comentarios = @(Invoke-JiraPaginatedGet -Endpoint "/rest/api/2/issue/$Ticket/comment" -ItemsProperty "comments")
+
+        # 4. Validar comentarios
+        if ($comentarios.Count -eq 0) {
+            Write-Host "[!] El ticket no tiene comentarios." -ForegroundColor Yellow
+            return
+        }
+
+        # 5. Mostrar comentarios
+        foreach ($comentario in ($comentarios | Sort-Object created)) {
+
+            $autor   = $comentario.author.displayName
+            $usuario = $comentario.author.name
+            $fecha   = ([datetime]$comentario.created).ToString("dd/MM/yyyy HH:mm:ss")
+            $texto   = $comentario.body
+
+            Write-Host ""
+            Write-Host "Autor: $autor ($usuario)" -ForegroundColor Cyan
+            Write-Host "Fecha: $fecha" -ForegroundColor Yellow
+            Write-Host "Comentario:" -ForegroundColor Green
+            Write-Host $texto
+            Write-Host "------------------------------------------------------------" -ForegroundColor DarkGray
+        }
+
+    }
+    catch {
+        Write-Host "[!] Error consultando Jira: $($_.Exception.Message)" -ForegroundColor Red
+    }
+}
+
+function Get-JiraTicketHistory {
+
+    [CmdletBinding()]
+    param()
+
+    # 1. Solicitar ticket
+    $Ticket = (Read-Host "Ingrese el numero de ticket").Trim()
+
+    if ([string]::IsNullOrWhiteSpace($Ticket)) {
+        Write-Host "[!] Debe ingresar un ticket." -ForegroundColor Red
+        return
+    }
+
+    try {
+
+        # 2. Consultar historial de cambios
+        $resultado = Invoke-JiraApi -Endpoint "/rest/api/2/issue/$($Ticket)?expand=changelog"
+
+        # 4. Validar historial
+        $historial = @($resultado.changelog.histories)
+
+        if ($historial.Count -eq 0) {
+            Write-Host "[!] El ticket no tiene historial de cambios." -ForegroundColor Yellow
+            return
+        }
+
+        # 5. Mostrar historial
+        foreach ($cambio in ($historial | Sort-Object created)) {
+
+            # Obtener autor del cambio
+            $autor = $null
+            $usuario = $null
+
+            if (-not [string]::IsNullOrWhiteSpace($cambio.author.displayName)) {
+                $autor = $cambio.author.displayName
+            }
+            elseif (-not [string]::IsNullOrWhiteSpace($cambio.author.key)) {
+                $autor = $cambio.author.key
+            }
+            else {
+                $autor = "[AUTOR NO DISPONIBLE]"
+            }
+
+            # Obtener usuario de Jira
+            if (-not [string]::IsNullOrWhiteSpace($cambio.author.name)) {
+                $usuario = $cambio.author.name
+            }
+            elseif (-not [string]::IsNullOrWhiteSpace($cambio.author.key)) {
+                $usuario = $cambio.author.key
+            }
+            else {
+                $usuario = "DESCONOCIDO"
+            }
+
+            $fecha = ([datetime]$cambio.created).ToString("dd/MM/yyyy HH:mm:ss")
+
+            foreach ($item in $cambio.items) {
+
+                $campo = $item.field
+                $valorOriginal = $item.fromString
+                $nuevoValor = $item.toString
+
+                if ([string]::IsNullOrWhiteSpace($valorOriginal)) {
+                    $valorOriginal = "[VACIO]"
+                }
+
+                if ([string]::IsNullOrWhiteSpace($nuevoValor)) {
+                    $nuevoValor = "[VACIO]"
+                }
+
+                Write-Host ""
+                Write-Host "Autor: $autor ($usuario)" -ForegroundColor Cyan
+                Write-Host "Fecha: $fecha" -ForegroundColor Yellow
+                Write-Host "Campo: $campo" -ForegroundColor Green
+                Write-Host "Valor Original: $valorOriginal" -ForegroundColor White
+                Write-Host "Nuevo Valor: $nuevoValor" -ForegroundColor Magenta
+
+                Write-Host "------------------------------------------------------------" -ForegroundColor DarkGray
+            }
+        }
+
+    }
+    catch {
+        Write-Host "[!] Error consultando historial de Jira: $($_.Exception.Message)" -ForegroundColor Red
+    }
+}
+
+function Get-JiraResueltosPorMesMicro {
+
+    [CmdletBinding()]
+    param()
+
+    # ==========================================
+    # 1. SOLICITAR MES Y AÑO
+    # ==========================================
+
+    $Mes = Read-Host "Ingrese el mes (01-12)"
+    $Anio = Read-Host "Ingrese el año (Ejemplo: 2026)"
+
+    $MesNumero = 0
+    $AnioNumero = 0
+
+    if (
+        -not [int]::TryParse($Mes, [ref]$MesNumero) -or
+        -not [int]::TryParse($Anio, [ref]$AnioNumero) -or
+        $MesNumero -lt 1 -or
+        $MesNumero -gt 12 -or
+        $AnioNumero -lt 2000 -or
+        $AnioNumero -gt 9998
+    ) {
+        Write-Host "[!] Mes o año invalido." -ForegroundColor Red
+        return
+    }
+
+    $FechaInicio = Get-Date -Year $AnioNumero -Month $MesNumero -Day 1
+    $FechaFin = $FechaInicio.AddMonths(1)
+
+    # ==========================================
+    # 2. CONFIGURACION
+    # ==========================================
+
+    $ValorBuscado = "REQUERIMIENTOS MICROINFORMATICA"
+
+    $CamposBuscados = @(
+        "assignee",
+        "Encargado de la Atención"
+    )
+
+    $Resultados = [System.Collections.Generic.List[object]]::new()
+
+    $TotalProcesados = 0
+    $TotalErrores = 0
+    $TotalHistorialesIncompletos = 0
+
+    # ==========================================
+    # 4. CONSULTA JQL
+    # ==========================================
+
+    $JQL = @"
+project = SIS
+AND issuetype in ("Incidencias - Sistemas", "Requerimientos - Sistemas")
+AND "Encargado de la Atención" in (EM72972834, EM73099749, atencionesprogramadasmicroinformatica, "REQUERIMIENTOS MICROINFORMATICA", EM71747408, EM77169268, EM70368208, EM71548320, EM46487865, EM73104921, EM41468124, EM74174437, EM72647765, EM46739578, EM74660304, EM74549123, EM72478872, EM73110753, EM76314965, EM42313820, EM71014108, EM70445460, EM47881433, EM003867373, EM47051516, EM72478872, EM73149111, EM10644144, EM72844508, EM70668632, EM75368140, EM75391615, EM75555546, EM42771404)
+AND status = Resuelto
+AND resolved >= "$($FechaInicio.ToString('yyyy-MM-dd'))"
+AND resolved < "$($FechaFin.ToString('yyyy-MM-dd'))"
+ORDER BY resolved ASC
+"@
+
+    Write-Host ""
+    Write-Host "==============================================" -ForegroundColor Cyan
+    Write-Host " CONSULTANDO TICKETS RESUELTOS" -ForegroundColor Green
+    Write-Host " PERIODO: $MesNumero/$AnioNumero" -ForegroundColor Yellow
+    Write-Host "==============================================" -ForegroundColor Cyan
+
+    try {
+
+        # ==========================================
+        # 5. BUSCAR TICKETS CON PAGINACION
+        # ==========================================
+
+        $CamposJQL = @(
+            "summary",
+            "issuetype",
+            "customfield_11299",
+            "resolutiondate",
+            "customfield_13701",
+            "customfield_13700"
+        )
+
+        $Tickets = @(Invoke-JiraJqlSearch -Jql $JQL -Fields $CamposJQL)
+        $TotalTickets = $Tickets.Count
+
+        Write-Host ""
+        Write-Host "Tickets encontrados: $TotalTickets" -ForegroundColor Cyan
+        Write-Host ""
+
+        # ==========================================
+        # 6. PROCESAR CADA TICKET
+        # ==========================================
+
+        foreach ($Ticket in $Tickets) {
+
+                $TicketKey = $Ticket.key
+
+                $TotalProcesados++
+
+                $Porcentaje = [math]::Min(
+                    100,
+                    ($TotalProcesados / [math]::Max(1, $TotalTickets)) * 100
+                )
+
+                Write-Progress `
+                    -Activity "Consultando tickets de Jira" `
+                    -Status "Procesando $TicketKey ($TotalProcesados de $TotalTickets)" `
+                    -PercentComplete $Porcentaje
+                
+                # ==========================================
+                # OBTENER TIPO DE TICKET
+                # ==========================================
+
+                $TipoTicket = [string]$Ticket.fields.issuetype.name
+
+                if ([string]::IsNullOrWhiteSpace($TipoTicket)) {
+                    $TipoTicket = "[SIN TIPO]"
+                }
+
+
+                # ==========================================
+                # OBTENER CATEGORIA DE CIERRE
+                # ==========================================
+
+                $CategoriaCierre = "[SIN CATEGORIA]"
+
+                switch ($TipoTicket) {
+
+                    "Incidencias - Sistemas" {
+
+                        $CategoriaCierre = Get-JiraCategoriaCierre `
+                            -Campo $Ticket.fields.customfield_13701
+
+                    }
+
+                    "Requerimientos - Sistemas" {
+
+                        $CategoriaCierre = Get-JiraCategoriaCierre `
+                            -Campo $Ticket.fields.customfield_13700
+
+                    }
+
+                }
+
+                # ==========================================
+                # 7. OBTENER RESUMEN
+                # ==========================================
+
+                $Resumen = $Ticket.fields.summary
+
+                if ([string]::IsNullOrWhiteSpace($Resumen)) {
+                    $Resumen = "[SIN RESUMEN]"
+                }
+
+                # ==========================================
+                # 8. OBTENER ENCARGADO ACTUAL
+                # ==========================================
+
+                $CampoActual = $Ticket.fields.customfield_11299
+
+                $EncargadoActual = "[SIN ASIGNAR]"
+
+                if ($null -ne $CampoActual) {
+
+                    $ValoresActuales = @(
+                        foreach ($Elemento in @($CampoActual)) {
+
+                            if ($null -eq $Elemento) {
+                                continue
+                            }
+
+                            if ($Elemento -is [string]) {
+                                $Elemento
+                            }
+                            elseif ($Elemento.displayName) {
+                                $Elemento.displayName
+                            }
+                            elseif ($Elemento.value) {
+                                $Elemento.value
+                            }
+                            elseif ($Elemento.name) {
+                                $Elemento.name
+                            }
+                            else {
+                                [string]$Elemento
+                            }
+
+                        }
+                    )
+
+                    $ValoresActuales = @(
+                        $ValoresActuales |
+                            Where-Object {
+                                -not [string]::IsNullOrWhiteSpace($_)
+                            }
+                    )
+
+                    if ($ValoresActuales.Count -gt 0) {
+                        $EncargadoActual = $ValoresActuales -join ", "
+                    }
+
+                }
+
+                # ==========================================
+                # OBTENER FECHA DE RESOLUCION
+                # ==========================================
+
+                $FechaResolucion = $null
+
+                if ($Ticket.fields.resolutiondate) {
+
+                    $FechaResolucion = (
+                        [datetimeoffset]::Parse(
+                            $Ticket.fields.resolutiondate,
+                            [System.Globalization.CultureInfo]::InvariantCulture
+                        )
+                    ).ToLocalTime().DateTime
+
+                }
+
+                # ==========================================
+                # 9. CONSULTAR HISTORIAL DEL TICKET
+                # ==========================================
+
+                $UltimoCambio = $null
+
+                try {
+
+                    $Respuesta = Invoke-JiraApi `
+                        -Endpoint "/rest/api/2/issue/$($TicketKey)?expand=changelog" `
+                        -Session $global:jiraSession
+
+                    $PaginaHistorial = @(
+                        $Respuesta.changelog.histories |
+                            Where-Object { $null -ne $_ }
+                    )
+
+                    # Detectar historial truncado
+                    if (
+                        $null -ne $Respuesta.changelog.total -and
+                        $PaginaHistorial.Count -lt [int]$Respuesta.changelog.total
+                    ) {
+
+                        $TotalHistorialesIncompletos++
+
+                        Write-Warning "Historial incompleto en $TicketKey. Recibidos: $($PaginaHistorial.Count). Total: $($Respuesta.changelog.total)."
+
+                        # No generar una fecha potencialmente incorrecta
+                        continue
+
+                    }
+
+                    # ==========================================
+                    # 10. REVISAR HISTORIAL
+                    # ==========================================
+
+                    foreach ($Cambio in $PaginaHistorial) {
+
+                        if ([string]::IsNullOrWhiteSpace($Cambio.created)) {
+                            continue
+                        }
+
+                        $FechaCambio = [datetimeoffset]::Parse(
+                            $Cambio.created,
+                            [System.Globalization.CultureInfo]::InvariantCulture
+                        )
+
+                        $FechaLocal = $FechaCambio.ToLocalTime().DateTime
+
+                        # ==========================================
+                        # 11. FILTRAR FECHA DE DERIVACION
+                        # ==========================================
+
+                        if (
+                            $FechaLocal -lt $FechaInicio -or
+                            $FechaLocal -ge $FechaFin
+                        ) {
+                            continue
+                        }
+
+                        # ==========================================
+                        # 12. VALIDAR CAMPOS Y NUEVO VALOR
+                        # ==========================================
+
+                        foreach ($Item in $Cambio.items) {
+
+                            $Campo = [string]$Item.field
+                            $NuevoValor = [string]$Item.toString
+
+                            $CampoValido = (
+                                $Campo -in $CamposBuscados -or
+                                $Item.fieldId -eq "customfield_11299"
+                            )
+
+                            $ValorValido = (
+                                $NuevoValor.Trim() -eq $ValorBuscado
+                            )
+
+                            if (-not ($CampoValido -and $ValorValido)) {
+                                continue
+                            }
+
+                            # ==========================================
+                            # 13. CONSERVAR ULTIMA DERIVACION
+                            # ==========================================
+
+                            if (
+                                $null -eq $UltimoCambio -or
+                                $FechaCambio -gt $UltimoCambio.FechaOriginal
+                            ) {
+
+                                $UltimoCambio = [PSCustomObject]@{
+                                    FechaOriginal = $FechaCambio
+                                    FechaLocal    = $FechaLocal
+                                }
+
+                            }
+
+                        }
+
+                    }
+
+                    # ==========================================
+                    # 14. AGREGAR TICKET AL REPORTE
+                    # ==========================================
+
+                    if ($null -ne $UltimoCambio) {
+
+                        $Resultados.Add(
+
+                            [PSCustomObject]@{
+
+                                Ticket = $TicketKey
+
+                                Tipo = $TipoTicket
+
+                                Resumen = $Resumen
+
+                                'Encargado de la Atención' = $EncargadoActual
+
+                                'Ultima derivación (a micro)' = $UltimoCambio.FechaLocal
+
+                                'Fecha de resolución' = $FechaResolucion
+
+                                'Categoria Cierre' = $CategoriaCierre
+
+                            }
+
+                        )
+
+                    }
+                }
+                catch {
+                    $TotalErrores++
+
+                    Write-Warning "Error consultando historial de ${TicketKey}: $($_.Exception.Message)"
+
+                    continue
+                }
+
+            }
+
+        Write-Progress `
+            -Activity "Consultando tickets de Jira" `
+            -Completed
+
+        # ==========================================
+        # 16. ORDENAR RESULTADOS
+        # ==========================================
+
+        $ResultadosOrdenados = @(
+            $Resultados |
+                Sort-Object 'Ultima derivación (a micro)' -Descending
+        )
+
+        # ==========================================
+        # 17. MOSTRAR REPORTE
+        # ==========================================
+
+        Write-Host ""
+        Write-Host "============================================================" -ForegroundColor Cyan
+        Write-Host " REPORTE DE DERIVACIONES A MICROINFORMATICA" -ForegroundColor Green
+        Write-Host " PERIODO: $MesNumero/$AnioNumero" -ForegroundColor Yellow
+        Write-Host "============================================================" -ForegroundColor Cyan
+
+        $Cultura = [System.Globalization.CultureInfo]::GetCultureInfo("es-ES")
+
+        if ($ResultadosOrdenados.Count -eq 0) {
+
+            Write-Host ""
+            Write-Host "[!] No se encontraron derivaciones." -ForegroundColor Yellow
+
+        }
+        else {
+
+            foreach ($Resultado in $ResultadosOrdenados) {
+
+                # FECHA DE DERIVACION
+                $FechaDerivacionTexto = "[SIN FECHA]"
+
+                if ($Resultado.'Ultima derivación (a micro)') {
+
+                    $FechaDerivacionTexto = (
+                        $Resultado.'Ultima derivación (a micro)'
+                    ).ToString(
+                        "dd/MMM/yyyy HH:mm:ss",
+                        $Cultura
+                    )
+
+                }
+
+                # FECHA DE RESOLUCION
+                $FechaResolucionTexto = "[SIN FECHA]"
+
+                if ($Resultado.'Fecha de resolución') {
+
+                    $FechaResolucionTexto = (
+                        $Resultado.'Fecha de resolución'
+                    ).ToString(
+                        "dd/MMM/yyyy HH:mm:ss",
+                        $Cultura
+                    )
+
+                }
+
+                # IMPRIMIR TICKET
+                Write-Host ""
+
+                Write-Host "Ticket                      : " -NoNewline -ForegroundColor Cyan
+                Write-Host $Resultado.Ticket -ForegroundColor White
+
+                Write-Host "Tipo                        : " -NoNewline -ForegroundColor Cyan
+                Write-Host $Resultado.Tipo -ForegroundColor White
+
+                Write-Host "Resumen                     : " -NoNewline -ForegroundColor Cyan
+                Write-Host $Resultado.Resumen -ForegroundColor White
+
+                Write-Host "Encargado de la Atención    : " -NoNewline -ForegroundColor Cyan
+                Write-Host $Resultado.'Encargado de la Atención' -ForegroundColor White
+
+                Write-Host "Ultima derivación (a micro) : " -NoNewline -ForegroundColor Cyan
+                Write-Host $FechaDerivacionTexto -ForegroundColor Yellow
+
+                Write-Host "Fecha de resolución         : " -NoNewline -ForegroundColor Cyan
+                Write-Host $FechaResolucionTexto -ForegroundColor Green
+
+                Write-Host "Categoria Cierre            : " -NoNewline -ForegroundColor Cyan
+                Write-Host $Resultado.'Categoria Cierre' -ForegroundColor Magenta
+            }
+        }
+
+        # ==========================================
+        # 18. RESUMEN
+        # ==========================================
+
+        Write-Host ""
+        Write-Host "==============================================" -ForegroundColor Cyan
+        Write-Host " RESUMEN DE CONSULTA" -ForegroundColor Green
+        Write-Host "==============================================" -ForegroundColor Cyan
+
+        Write-Host "Tickets resueltos encontrados : $TotalTickets" -ForegroundColor White
+        Write-Host "Tickets procesados            : $TotalProcesados" -ForegroundColor White
+        Write-Host "Tickets derivados             : $($ResultadosOrdenados.Count)" -ForegroundColor Green
+        Write-Host "Errores de consulta           : $TotalErrores" -ForegroundColor Yellow
+        Write-Host "Historiales incompletos       : $TotalHistorialesIncompletos" -ForegroundColor Yellow
+
+        Write-Host ""
+
+        # ==========================================
+        # 19. EXPORTAR REPORTE A CSV
+        # ==========================================
+
+        Write-Host ""
+        Write-Host "==============================================" -ForegroundColor Cyan
+        Write-Host " EXPORTANDO REPORTE A CSV" -ForegroundColor Green
+        Write-Host "==============================================" -ForegroundColor Cyan
+
+        # Ruta del archivo CSV
+        $RutaCSV = "C:\Temp\Derivaciones_Micro_${MesNumero}_${AnioNumero}.csv"
+
+        # Crear carpeta si no existe
+        $CarpetaCSV = Split-Path $RutaCSV -Parent
+
+        if (-not (Test-Path $CarpetaCSV)) {
+            New-Item -ItemType Directory -Path $CarpetaCSV -Force | Out-Null
+        }
+
+        # Exportar resultados
+        $ResultadosOrdenados |
+            Select-Object `
+                Ticket,
+                Tipo,
+                Resumen,
+                'Encargado de la Atención',
+                @{
+                    Name = 'Ultima derivación (a micro)'
+                    Expression = {
+                        if ($_.'Ultima derivación (a micro)') {
+                            $_.'Ultima derivación (a micro)'.ToString(
+                                "dd/MMM/yyyy HH:mm:ss",
+                                $Cultura
+                            )
+                        }
+                        else {
+                            "[SIN FECHA]"
+                        }
+                    }
+                },
+                @{
+                    Name = 'Fecha de resolución'
+                    Expression = {
+                        if ($_.'Fecha de resolución') {
+                            $_.'Fecha de resolución'.ToString(
+                                "dd/MMM/yyyy HH:mm:ss",
+                                $Cultura
+                            )
+                        }
+                        else {
+                            "[SIN FECHA]"
+                        }
+                    }
+                },
+                'Categoria Cierre' |
+            Export-Csv `
+                -Path $RutaCSV `
+                -Delimiter ";" `
+                -NoTypeInformation `
+                -Encoding UTF8
+
+        Write-Host ""
+        Write-Host "[OK] Reporte exportado correctamente." -ForegroundColor Green
+        Write-Host "Archivo: $RutaCSV" -ForegroundColor Yellow
+    } catch {
+        Write-Host "[!] ERROR CONSULTANDO JIRA" -ForegroundColor Red
+
+        Write-Host "Mensaje: $($_.Exception.Message)"
+
+        $Response = $_.Exception.Response
+
+        if ($Response) {
+            Write-Host "Codigo HTTP: $([int]$Response.StatusCode)"
+
+            $Stream = $Response.GetResponseStream()
+            $Reader = New-Object System.IO.StreamReader($Stream)
+
+            $Detalle = $Reader.ReadToEnd()
+
+            Write-Host "DETALLE DEL ERROR:"
+            Write-Host $Detalle
+
+            $Reader.Dispose()
+        }
+    }
+}
+
+function Get-JiraPreparacionEquipos {
+    [CmdletBinding()]
+    param ()
+
+    # Solicitar cantidad de tickets
+    do {
+        $entrada = Read-Host "Ingrese cantidad de tickets a consultar"
+
+        $Limite = 0
+        $valido = [int]::TryParse($entrada, [ref]$Limite)
+
+        if (-not $valido -or $Limite -lt 1) {
+            Write-Host "[!] Ingresa un número entero mayor a 0." -ForegroundColor Yellow
+        }
+
+    } while (-not $valido -or $Limite -lt 1)
+
+    Write-Host "[INFO] Consultando los últimos $Limite tickets..." -ForegroundColor Cyan
+
+    # 1. Consulta JQL
+    $jql = @"
+project = SIS
+AND summary ~ "PREPARACION DE EQUIPO"
+AND issuetype in ("Incidencias - Sistemas", "Requerimientos - Sistemas")
+AND status = Resuelto
+ORDER BY resolved DESC
+"@
+
+    # 2. Campos necesarios
+    $campos = @(
+        "issuetype",
+        "resolutiondate",
+        "customfield_13700",
+        "customfield_13701",
+        "customfield_11299"
+    )
+
+    try {
+
+        # 3. Consultar Jira
+        $issues = @(Invoke-JiraJqlSearch -Jql $jql -Fields $campos -MaxItems $Limite)
+
+        if ($issues.Count -eq 0) {
+            Write-Host "[!] No se encontraron tickets." -ForegroundColor Yellow
+            return
+        }
+
+        # 4. Procesar resultados
+        $lista = @(
+            foreach ($issue in $issues) {
+
+                $f = $issue.fields
+
+                # Categoria segun tipo de ticket
+                if ($f.issuetype.name -eq "Incidencias - Sistemas") {
+                    $categoriaRaw = $f.customfield_13701
+                }
+                else {
+                    $categoriaRaw = $f.customfield_13700
+                }
+
+                # Obtener categoria principal y subcategoria
+                if ($null -eq $categoriaRaw) {
+                    $categoria = "Sin categoria"
+                } 
+                else {
+                    $categoriaPrincipal = $categoriaRaw.value
+                    $subcategoria = $categoriaRaw.child.value
+
+                    if ($categoriaPrincipal -and $subcategoria) {
+                        $categoria = "$categoriaPrincipal > $subcategoria"
+                    }
+                    elseif ($categoriaPrincipal) {
+                        $categoria = $categoriaPrincipal
+                    }
+                    elseif ($subcategoria) {
+                        $categoria = $subcategoria
+                    }
+                    else {
+                        $categoria = "Sin categoria"
+                    }
+                }
+
+                # Encargado de la atencion
+                $encargadoRaw = $f.customfield_11299
+
+                if ($null -eq $encargadoRaw) {
+                    $encargado = "Sin encargado"
+                }
+                elseif ($encargadoRaw.displayName) {
+                    $encargado = $encargadoRaw.displayName
+                }
+                elseif ($encargadoRaw.value) {
+                    $encargado = $encargadoRaw.value
+                }
+                else {
+                    $encargado = "$encargadoRaw"
+                }
+
+                # Fecha de resolución
+                $fechaResolucion = "Sin resolver"
+
+                if ($f.resolutiondate) {
+                    $fechaResolucion = ([datetimeoffset]::Parse(
+                        $f.resolutiondate
+                    )).ToLocalTime().ToString("dd/MM/yyyy HH:mm")
+                }
+
+                [PSCustomObject]@{
+                    Ticket = $issue.key
+                    Categoria = $categoria
+                    Encargado = $encargado
+                    FechaResolucion = $fechaResolucion
+                }
+            }
+        )
+
+        # 6. Mostrar tabla
+        Write-Host ""
+        Write-Host "========== PREPARACION DE EQUIPOS ==========" -ForegroundColor Cyan
+
+        $lista |
+            Format-Table Ticket, Categoria, Encargado, FechaResolucion -AutoSize |
+            Out-Host
+
+        Write-Host "[OK] Total de tickets: $($lista.Count)" -ForegroundColor Green
+
+        return $lista
+
+    }
+    catch {
+        Write-Host "[!] Error consultando Jira: $($_.Exception.Message)" -ForegroundColor Red
+    }
+}
+
 # TODO: Agregar aquí futuras funciones operativas de Jira (ej: Get-JiraTicket, Set-JiraStatus, etc.)
 
 # * ==============================================================================
@@ -430,29 +1870,49 @@ function Show-MainMenu {
         Write-Host "======================================================================" -ForegroundColor Cyan
         Write-Host "                  GESTIÓN Y AUTOMATIZACIÓN DE JIRA                    " -ForegroundColor Yellow
         Write-Host "======================================================================" -ForegroundColor Cyan
-        Write-Host "  [1] Generar Encuestas de Satisfacción (Tickets Resueltos Hoy)"
-        Write-Host "  [2] Generar Encuestas por Fecha Específica o Rango de Días"
-        Write-Host "  [3] Actualizar Contraseña de Jira"
-        Write-Host "  [4] Cerrar Sesión Jira"
-        Write-Host "  [0] Salir"
+        Write-Host "  [1]  Identificar Custom Fields de un Ticket"
+        Write-Host "  [2]  Consultar mis Tickets GDS Abiertos"
+        Write-Host "  [3]  Generar Encuestas de Satisfacción (Tickets Resueltos Hoy)"
+        Write-Host "  [4]  Generar Encuestas por Fecha Específica o Rango de Días"
+        Write-Host "  [5]  Consultar Comentarios de un Ticket"
+        Write-Host "  [6]  Consultar Histórico de Cambios de un Ticket"
+        Write-Host "  [7]  Consultar Tickets Resueltos por Mes (Microinformática)"
+        Write-Host "  [8]  Consultar Últimos Tickets de Preparación de Equipos"
+        Write-Host "  [9]  Actualizar Contraseña de Jira"
+        Write-Host "  [10] Cerrar Sesión Jira"
+        Write-Host ""
+        Write-Host "  [0]  Salir" -ForegroundColor Red
         Write-Host "======================================================================" -ForegroundColor Cyan
 
-        $opcion = Read-Host "Selecciona una opción [0-4]"
+        $opcion = Read-Host "Selecciona una opción [0-9]"
 
         switch ($opcion) {
-            '1' { Invoke-EncuestaSatisfaccion; break }
-            '2' { Invoke-EncuestaSatisfaccionRango; break }
-            '3' { Set-JiraPassword; break }
-            '4' {
-                Disconnect-Jira
+            '1'  {
+                $ticket = Read-Host "Ingresa el ticket Jira"
+
+                if ([string]::IsNullOrWhiteSpace($ticket)) {
+                    $ticket = "SIS-2012351"
+                }
+
+                Get-JiraTicketCustomFields -Ticket $ticket
+
                 break
             }
-            '0' {
+            '2'  { Get-JiraGDSAbiertos; break }
+            '3'  { Invoke-EncuestaSatisfaccion; break }
+            '4'  { Invoke-EncuestaSatisfaccionRango; break }
+            '5'  { Get-JiraTicketComments; break }
+            '6'  { Get-JiraTicketHistory; break }
+            '7'  { Get-JiraResueltosPorMesMicro; break }
+            '8'  { Get-JiraPreparacionEquipos; break }
+            '9'  { Set-JiraPassword; break }
+            '10' { Disconnect-Jira; break }
+            '0'  {
                 Write-Host "`nSaliendo del programa. ¡Hasta pronto!`n" -ForegroundColor Green
                 return
             }
             default {
-                Write-Host "[!] Opción inválida. Elige un número del 0 al 4." -ForegroundColor Red
+                Write-Host "[!] Opción inválida. Elige un número del 0 al 7." -ForegroundColor Red
                 continue
             }
         }
